@@ -1,16 +1,20 @@
 # Phase 3 Full Multi-Seed Sweep Grid (Colab A100 Native FP64)
-# DO NOT LAUNCH until Gate 1 + Phase 2 pilot results are reviewed and approved by the user.
+# DO NOT LAUNCH until Phase 3A pre-flight results are reviewed and approved by the user.
 #
-# Structure (~381 runs across 3 seeds, 40k steps canonical, float64 Barron CE + SGLD LLC):
-#   - H1: 2D (weight_decay, k) phase diagram on mod_add_97, mod_add_77, s5_comp (Transformer)
-#   - H2: Pure 2-adic grokking at wd=0.0 (+ lr=3e-4 AdamW & SGD+momentum 0.9 ablations)
-#   - H3a/H3b: Matched storage bits (Q3.k vs E4M(k-2)) and matched local precision (m=k unbounded)
-#   - Secondary architecture: 2-layer bias-free ReLU MLP replication on mod_add_97
-#   - Mandatory negative controls: shuffled labels on mod_add_97 + standard_ce vs barron_ce
+# Smart step budgets:
+#   - High-lambda (wd >= 0.1) mod_add_97 & mod_add_77 Transformer runs: 20,000 steps
+#   - Low-lambda / wd = 0.0 mod_add_97 Transformer runs (H2, k in {2,3,4,5} + fp64): 50,000 steps
+#   - All s5_comp Transformer runs (H1, H2, H3a, H3b) and all 2-layer ReLU MLPs: 40,000 steps
+#   - Causal mechanism controls (hard_threshold_ste & matched_noise): 20,000 steps
+#   - Upgraded Softmax Collapse control: standard_ce vs barron_ce pairs at
+#       (a) float32 wd=1.0 (explicit allow_fp32_control=true, 20k steps)
+#       (b) float64 wd=0.0 (40k steps, where maxZ >> 36.7)
 
 defaults:
   output_dir: runs
   loss: barron_ce
+  dtype: float64
+  allow_fp32_control: false
   optimizer: adamw
   lr: 1.0e-3
   betas: [0.9, 0.98]
@@ -36,6 +40,7 @@ grids:
       task: mod_add_97
       arch: transformer
       quant_mode: dyadic_ste
+      steps: 20000
     axes:
       weight_decay: [0.1, 0.3, 1.0, 2.0]
       k: [3, 4, 5, 6, 8]
@@ -46,6 +51,7 @@ grids:
       task: mod_add_97
       arch: transformer
       quant_mode: fp64
+      steps: 20000
     axes:
       weight_decay: [0.1, 0.3, 1.0, 2.0]
       seed: [0, 1, 2]
@@ -55,6 +61,7 @@ grids:
       task: mod_add_77
       arch: transformer
       quant_mode: dyadic_ste
+      steps: 20000
     axes:
       weight_decay: [0.1, 0.3, 1.0, 2.0]
       k: [3, 4, 5, 6]
@@ -65,6 +72,7 @@ grids:
       task: mod_add_77
       arch: transformer
       quant_mode: fp64
+      steps: 20000
     axes:
       weight_decay: [0.1, 0.3, 1.0, 2.0]
       seed: [0, 1, 2]
@@ -74,6 +82,7 @@ grids:
       task: s5_comp
       arch: transformer
       quant_mode: dyadic_ste
+      steps: 40000
       llc_lr: 1.0e-5
       llc_localization: 1000.0
     axes:
@@ -86,6 +95,7 @@ grids:
       task: s5_comp
       arch: transformer
       quant_mode: fp64
+      steps: 40000
       llc_lr: 1.0e-5
       llc_localization: 1000.0
     axes:
@@ -93,7 +103,7 @@ grids:
       seed: [0, 1, 2]
 
   # -------------------------------------------------------------------------
-  # H2: Pure 2-adic Grokking at lambda = 0 (+ AdamW lr=3e-4 & SGD+mom ablations)
+  # H2: Pure 2-adic Grokking at lambda = 0 (k in {2,3,4,5}, 50k steps on mod_add_97)
   # -------------------------------------------------------------------------
   - prefix: full_h2_mod97_adam1e3
     fixed:
@@ -102,8 +112,9 @@ grids:
       quant_mode: dyadic_ste
       weight_decay: 0.0
       lr: 1.0e-3
+      steps: 50000
     axes:
-      k: [3, 4, 5, 6]
+      k: [2, 3, 4, 5]
       seed: [0, 1, 2]
 
   - prefix: full_h2_mod97_adam1e3
@@ -113,6 +124,7 @@ grids:
       quant_mode: fp64
       weight_decay: 0.0
       lr: 1.0e-3
+      steps: 50000
     axes:
       seed: [0, 1, 2]
 
@@ -123,8 +135,9 @@ grids:
       quant_mode: dyadic_ste
       weight_decay: 0.0
       lr: 3.0e-4
+      steps: 50000
     axes:
-      k: [3, 4, 5, 6]
+      k: [2, 3, 4, 5]
       seed: [0, 1, 2]
 
   - prefix: full_h2_mod97_sgd
@@ -136,8 +149,9 @@ grids:
       momentum: 0.9
       weight_decay: 0.0
       lr: 1.0e-1
+      steps: 50000
     axes:
-      k: [3, 4, 5, 6]
+      k: [2, 3, 4, 5]
       seed: [0, 1, 2]
 
   - prefix: full_h2_s5_adam1e3
@@ -147,10 +161,11 @@ grids:
       quant_mode: dyadic_ste
       weight_decay: 0.0
       lr: 1.0e-3
+      steps: 40000
       llc_lr: 1.0e-5
       llc_localization: 1000.0
     axes:
-      k: [4, 5, 6]
+      k: [2, 3, 4, 5]
       seed: [0, 1, 2]
 
   # -------------------------------------------------------------------------
@@ -162,6 +177,7 @@ grids:
       arch: transformer
       quant_mode: dyadic_ste
       clamp_int_bits: 2
+      steps: 20000
     axes:
       weight_decay: [0.3, 1.0]
       k: [3, 5, 7]
@@ -173,6 +189,7 @@ grids:
       arch: transformer
       quant_mode: float_mantissa_ste_bounded
       exp_bits: 4
+      steps: 20000
     axes:
       weight_decay: [0.3, 1.0]
       m: [1, 3, 5]
@@ -183,6 +200,7 @@ grids:
       task: mod_add_97
       arch: transformer
       quant_mode: float_mantissa_ste
+      steps: 20000
     axes:
       weight_decay: [0.3, 1.0]
       m: [3, 5, 7]
@@ -195,6 +213,7 @@ grids:
       quant_mode: dyadic_ste
       clamp_int_bits: 2
       weight_decay: 1.0
+      steps: 40000
       llc_lr: 1.0e-5
       llc_localization: 1000.0
     axes:
@@ -208,6 +227,7 @@ grids:
       quant_mode: float_mantissa_ste_bounded
       exp_bits: 4
       weight_decay: 1.0
+      steps: 40000
       llc_lr: 1.0e-5
       llc_localization: 1000.0
     axes:
@@ -220,6 +240,7 @@ grids:
       arch: transformer
       quant_mode: float_mantissa_ste
       weight_decay: 1.0
+      steps: 40000
       llc_lr: 1.0e-5
       llc_localization: 1000.0
     axes:
@@ -227,13 +248,28 @@ grids:
       seed: [0, 1, 2]
 
   # -------------------------------------------------------------------------
-  # Secondary Architecture: 2-layer bias-free ReLU MLP on mod_add_97
+  # Causal Mechanism Controls: dead-zone sparsity vs STE noise regularization
+  # -------------------------------------------------------------------------
+  - prefix: full_mech_mod97
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      quant_mode: [hard_threshold_ste, matched_noise]
+      k: [4, 5]
+      seed: [0, 1, 2]
+
+  # -------------------------------------------------------------------------
+  # Secondary Architecture: 2-layer bias-free ReLU MLP on mod_add_97 (40k steps)
   # -------------------------------------------------------------------------
   - prefix: full_mlp_mod97
     fixed:
       task: mod_add_97
       arch: mlp
       quant_mode: dyadic_ste
+      steps: 40000
       llc_lr: 5.0e-4
       llc_localization: 30.0
     axes:
@@ -246,6 +282,7 @@ grids:
       task: mod_add_97
       arch: mlp
       quant_mode: fp64
+      steps: 40000
       llc_lr: 5.0e-4
       llc_localization: 30.0
     axes:
@@ -258,6 +295,7 @@ grids:
       arch: mlp
       quant_mode: float_mantissa_ste
       m: 5
+      steps: 40000
       llc_lr: 5.0e-4
       llc_localization: 30.0
     axes:
@@ -271,6 +309,7 @@ grids:
       quant_mode: float_mantissa_ste_bounded
       m: 3
       exp_bits: 4
+      steps: 40000
       llc_lr: 5.0e-4
       llc_localization: 30.0
     axes:
@@ -278,7 +317,10 @@ grids:
       seed: [0, 1, 2]
 
   # -------------------------------------------------------------------------
-  # Mandatory Negative Controls (Shuffled Labels & Standard CE Softmax Collapse)
+  # Mandatory Negative Controls:
+  #   #1 Shuffled labels (mod_add_97)
+  #   #2 Softmax Collapse: standard_ce vs barron_ce pairs at
+  #      (a) float32 wd=1.0 (allow_fp32_control=true) and (b) float64 wd=0.0
   # -------------------------------------------------------------------------
   - prefix: full_ctrl_shuffled
     fixed:
@@ -286,6 +328,7 @@ grids:
       arch: transformer
       shuffled_labels: true
       quant_mode: fp64
+      steps: 20000
       eval_llc: false
     axes:
       weight_decay: [0.0, 1.0]
@@ -298,28 +341,35 @@ grids:
       shuffled_labels: true
       quant_mode: dyadic_ste
       k: 5
+      steps: 20000
       eval_llc: false
     axes:
       weight_decay: [0.0, 1.0]
       seed: [0, 1, 2]
 
-  - prefix: full_ctrl_stdce
+  - prefix: full_ctrl_softmax_fp32
     fixed:
       task: mod_add_97
       arch: transformer
-      loss: standard_ce
+      dtype: float32
+      allow_fp32_control: true
       quant_mode: fp64
+      weight_decay: 1.0
+      steps: 20000
+      eval_llc: false
     axes:
-      weight_decay: [0.0, 0.1, 1.0]
+      loss: [standard_ce, barron_ce]
       seed: [0, 1, 2]
 
-  - prefix: full_ctrl_stdce
+  - prefix: full_ctrl_softmax_fp64
     fixed:
       task: mod_add_97
       arch: transformer
-      loss: standard_ce
-      quant_mode: dyadic_ste
-      k: 5
+      dtype: float64
+      quant_mode: fp64
+      weight_decay: 0.0
+      steps: 40000
+      eval_llc: false
     axes:
-      weight_decay: [0.0, 0.1, 1.0]
+      loss: [standard_ce, barron_ce]
       seed: [0, 1, 2]

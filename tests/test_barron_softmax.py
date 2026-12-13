@@ -108,3 +108,22 @@ def test_rejects_float32_loudly() -> None:
         barron_log_softmax(z32)
     with pytest.raises(TypeError):
         standard_cross_entropy(z32, t)
+
+
+def test_explicit_fp32_control_demonstrates_softmax_collapse_and_barron_fix() -> None:
+    """With explicit allow_fp32=True, standard_ce suffers Softmax Collapse at [9,-9,-9] while barron_ce does not."""
+    z_b = torch.tensor([9.0, -9.0, -9.0], dtype=torch.float32, requires_grad=True)
+    z_s = torch.tensor([9.0, -9.0, -9.0], dtype=torch.float32, requires_grad=True)
+    t = torch.tensor(0, dtype=torch.int64)
+
+    loss_b = barron_cross_entropy(z_b, t, reduction="none", allow_fp32=True)
+    (grad_b,) = torch.autograd.grad(loss_b, z_b)
+    assert torch.isfinite(loss_b).all() and torch.isfinite(grad_b).all()
+    assert float(grad_b[0].item()) < 0.0
+    assert abs(float(grad_b.sum().item())) < 1e-12
+
+    loss_s = standard_cross_entropy(z_s.unsqueeze(0), t.unsqueeze(0), reduction="mean", allow_fp32=True)
+    (grad_s,) = torch.autograd.grad(loss_s, z_s)
+    # In float32, margin 18 > 16.6 causes p_0 to round to 1.0 => grad_s[0] == 0.0 (Softmax Collapse)
+    assert float(grad_s[0].item()) == 0.0
+    assert float(grad_s.sum().item()) > 0.0

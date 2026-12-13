@@ -50,7 +50,9 @@ class RunConfig:
     d_mlp: int = 512
     d_hidden: int = 256
     loss: str = "barron_ce"  # "barron_ce" | "standard_ce"
-    quant_mode: str = "fp64"  # "fp64" | "dyadic_ste" | "float_mantissa_ste" | "float_mantissa_ste_bounded"
+    dtype: str = "float64"  # "float64" | "float32" (ONLY with allow_fp32_control=True)
+    allow_fp32_control: bool = False
+    quant_mode: str = "fp64"  # "fp64" | "dyadic_ste" | "float_mantissa_ste" | "float_mantissa_ste_bounded" | "hard_threshold_ste" | "matched_noise"
     k: Optional[int] = None
     m: Optional[int] = None
     clamp_int_bits: Optional[int] = None
@@ -69,10 +71,11 @@ class RunConfig:
     # LLC estimation controls
     eval_llc: bool = False
     llc_steps: list[int] = field(default_factory=list)
-    llc_at_milestones: bool = True  # eval at step 0, t_mem, t_grok, and final step when eval_llc=True
+    llc_at_milestones: bool = True  # eval at step 0, t_mem, val25, val75, t_grok, and final when eval_llc=True
     llc_also_master: bool = False  # secondary pilot check around W_master
     llc_lr: float = 1e-4
     llc_localization: float = 10.0
+    llc_extra_localizations: list[float] = field(default_factory=list)  # gamma-sensitivity at grok & final
     llc_beta: Optional[float] = None
     llc_num_chains: int = 4
     llc_num_burnin: int = 150
@@ -124,7 +127,10 @@ def set_deterministic(seed: int, device: torch.device) -> None:
 
 def resolve_quant_config(cfg: RunConfig) -> QuantConfig:
     if cfg.quant_mode == "fp64":
-        return QuantConfig(mode="fp64")
+        return QuantConfig(
+            mode="fp64",
+            allow_fp32=(cfg.dtype == "float32" and cfg.allow_fp32_control),
+        )
     if cfg.quant_mode == "dyadic_ste":
         if cfg.k is None:
             raise ValueError("quant_mode='dyadic_ste' requires k.")
@@ -143,6 +149,14 @@ def resolve_quant_config(cfg: RunConfig) -> QuantConfig:
         else:
             raise ValueError("quant_mode='float_mantissa_ste_bounded' requires m or k.")
         return QuantConfig(mode="float_mantissa_ste_bounded", m=m, exp_bits=cfg.exp_bits)
+    if cfg.quant_mode == "hard_threshold_ste":
+        if cfg.k is None:
+            raise ValueError("quant_mode='hard_threshold_ste' requires k.")
+        return QuantConfig(mode="hard_threshold_ste", k=cfg.k)
+    if cfg.quant_mode == "matched_noise":
+        if cfg.k is None:
+            raise ValueError("quant_mode='matched_noise' requires k.")
+        return QuantConfig(mode="matched_noise", k=cfg.k)
     raise ValueError(f"Unsupported quant_mode: {cfg.quant_mode!r}")
 
 
@@ -160,6 +174,23 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         raise ValueError("MPS is forbidden per GEMINI.md (lacks float64). Use 'cpu' or 'cuda'.")
     if cfg.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("Requested --device cuda but CUDA is not available.")
+
+    if cfg.dtype == "float64":
+        compute_dtype = torch.float64
+    elif cfg.dtype == "float32":
+        if not cfg.allow_fp32_control:
+            raise ValueError(
+                "float32 is forbidden per GEMINI.md unless --allow-fp32-control is explicitly set "
+                "for the Softmax Collapse negative control."
+            )
+        if cfg.quant_mode != "fp64":
+            raise ValueError(
+                f"float32 negative control is restricted to unquantized quant_mode='fp64' "
+                f"(got {cfg.quant_mode!r})."
+            )
+        compute_dtype = torch.float32
+    else:
+        raise ValueError(f"Unsupported dtype {cfg.dtype!r}; expected 'float64' or 'float32'.")
 
     if cfg.num_threads is not None:
         torch.set_num_threads(int(cfg.num_threads))
@@ -195,12 +226,20 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         n_heads=cfg.n_heads,
         d_mlp=cfg.d_mlp,
         d_hidden=cfg.d_hidden,
-    ).to(device=device, dtype=torch.float64)
+    ).to(device=device, dtype=compute_dtype)
+    model.set_quant_seed(cfg.seed)
 
+    allow_fp32_loss = compute_dtype == torch.float32
     if cfg.loss == "barron_ce":
-        loss_fn = barron_cross_entropy
+        def train_loss_fn(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            return barron_cross_entropy(logits, targets, allow_fp32=allow_fp32_loss)
+
+        llc_loss_fn = barron_cross_entropy
     elif cfg.loss == "standard_ce":
-        loss_fn = standard_cross_entropy
+        def train_loss_fn(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            return standard_cross_entropy(logits, targets, allow_fp32=allow_fp32_loss)
+
+        llc_loss_fn = standard_cross_entropy
     else:
         raise ValueError(f"Unsupported loss {cfg.loss!r}; expected 'barron_ce' or 'standard_ce'.")
 
@@ -234,9 +273,13 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
 
     metrics_path = run_dir / "metrics.jsonl"
     llc_path = run_dir / "llc_trace.jsonl"
+    if llc_path.exists():
+        llc_path.unlink()
     explicit_llc_steps = set(int(s) for s in cfg.llc_steps)
 
     t_mem: Optional[int] = None
+    t_val25: Optional[int] = None
+    t_val75: Optional[int] = None
     t_grok: Optional[int] = None
     height_at_mem: Optional[dict[str, Any]] = None
     height_at_grok: Optional[dict[str, Any]] = None
@@ -245,7 +288,13 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
     llc_records: list[dict[str, Any]] = []
     t0 = time.perf_counter()
 
-    def _run_llc(step: int, tag: str) -> dict[str, Any]:
+    def _run_llc(
+        step: int,
+        tag: str,
+        train_acc: float,
+        val_acc: float,
+        h_layer: float,
+    ) -> dict[str, Any]:
         sgld_cfg = SGLDConfig(
             lr=cfg.llc_lr,
             localization=cfg.llc_localization,
@@ -258,14 +307,45 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
             strict=True,
         )
         rec_q = estimate_grok_model_llc(
-            model, train_x, train_y, loss_fn, sgld_cfg, center="quantized"
+            model, train_x, train_y, llc_loss_fn, sgld_cfg, center="quantized"
         )
-        entry: dict[str, Any] = {"step": step, "tag": tag, "quantized": rec_q}
-        if cfg.llc_also_master and quant_cfg.mode != "fp64":
+        entry: dict[str, Any] = {
+            "step": step,
+            "tag": tag,
+            "train_acc": float(train_acc),
+            "val_acc": float(val_acc),
+            "H_layer": float(h_layer),
+            "quantized": rec_q,
+        }
+        if cfg.llc_also_master and quant_cfg.mode not in ("fp64", "matched_noise"):
             rec_m = estimate_grok_model_llc(
-                model, train_x, train_y, loss_fn, sgld_cfg, center="master"
+                model, train_x, train_y, llc_loss_fn, sgld_cfg, center="master"
             )
             entry["master"] = rec_m
+        tag_parts = set(tag.split("+"))
+        if cfg.llc_extra_localizations and (tag_parts & {"grok", "final"}):
+            gamma_sweep: dict[str, Any] = {
+                f"{cfg.llc_localization:g}": rec_q,
+            }
+            for extra_gamma in cfg.llc_extra_localizations:
+                g_val = float(extra_gamma)
+                if math.isclose(g_val, float(cfg.llc_localization), rel_tol=1e-12):
+                    continue
+                extra_cfg = SGLDConfig(
+                    lr=cfg.llc_lr,
+                    localization=g_val,
+                    beta=cfg.llc_beta,
+                    num_chains=cfg.llc_num_chains,
+                    num_burnin=cfg.llc_num_burnin,
+                    num_draws=cfg.llc_num_draws,
+                    batch_size=cfg.llc_batch_size,
+                    seed=cfg.seed * 1009 + step,
+                    strict=True,
+                )
+                gamma_sweep[f"{g_val:g}"] = estimate_grok_model_llc(
+                    model, train_x, train_y, llc_loss_fn, extra_cfg, center="quantized"
+                )
+            entry["gamma_sweep"] = gamma_sweep
         llc_records.append(entry)
         with llc_path.open("a", encoding="utf-8") as lf:
             lf.write(json.dumps(entry, sort_keys=True) + "\n")
@@ -273,12 +353,14 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         return entry
 
     def _evaluate(step: int, grad_norm: float) -> dict[str, Any]:
-        nonlocal t_mem, t_grok, height_at_mem, height_at_grok, best_val_acc, max_val_loss_after_mem
+        nonlocal t_mem, t_val25, t_val75, t_grok, height_at_mem, height_at_grok
+        nonlocal best_val_acc, max_val_loss_after_mem
+        model.eval()
         with torch.no_grad():
             tr_logits = model(train_x, apply_quant=True)
             va_logits = model(val_x, apply_quant=True)
-            tr_loss = float(loss_fn(tr_logits, train_y).item())
-            va_loss = float(loss_fn(va_logits, val_y).item())
+            tr_loss = float(train_loss_fn(tr_logits, train_y).item())
+            va_loss = float(train_loss_fn(va_logits, val_y).item())
             if not (math.isfinite(tr_loss) and math.isfinite(va_loss)):
                 raise FloatingPointError(
                     f"Non-finite loss at step {step}: train_loss={tr_loss}, val_loss={va_loss}"
@@ -291,6 +373,8 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         h_stats = network_height_stats(q_weights, include_per_layer=False)
 
         just_memorized = False
+        just_val25 = False
+        just_val75 = False
         just_grokked = False
         if t_mem is None and tr_acc >= 0.99:
             t_mem = step
@@ -298,6 +382,12 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
             just_memorized = True
         if t_mem is not None and va_loss > max_val_loss_after_mem:
             max_val_loss_after_mem = va_loss
+        if t_val25 is None and va_acc >= 0.25:
+            t_val25 = step
+            just_val25 = True
+        if t_val75 is None and va_acc >= 0.75:
+            t_val75 = step
+            just_val75 = True
         if t_grok is None and va_acc >= 0.95:
             t_grok = step
             height_at_grok = dict(h_stats)
@@ -328,18 +418,34 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
                     tags.append("init")
                 if just_memorized:
                     tags.append("mem")
+                if just_val25:
+                    tags.append("val25")
+                if just_val75:
+                    tags.append("val75")
                 if just_grokked:
                     tags.append("grok")
                 if step == cfg.steps:
                     tags.append("final")
             if tags:
-                llc_entry = _run_llc(step, "+".join(dict.fromkeys(tags)))
+                llc_entry = _run_llc(
+                    step,
+                    "+".join(dict.fromkeys(tags)),
+                    train_acc=tr_acc,
+                    val_acc=va_acc,
+                    h_layer=float(h_stats["H_layer"]),
+                )
+                row["llc_tag"] = llc_entry["tag"]
                 row["llc_mean"] = llc_entry["quantized"]["llc_mean"]
                 row["llc_se"] = llc_entry["quantized"]["llc_se"]
                 row["llc_trace_drift"] = llc_entry["quantized"]["trace_drift"]
+                row["llc_base_loss"] = llc_entry["quantized"]["base_loss"]
+                row["llc_mean_loss_delta"] = llc_entry["quantized"]["mean_loss_delta"]
+                row["llc_mean_param_dist"] = llc_entry["quantized"]["mean_param_dist"]
                 if "master" in llc_entry:
                     row["llc_master_mean"] = llc_entry["master"]["llc_mean"]
                     row["llc_master_se"] = llc_entry["master"]["llc_se"]
+                    row["llc_master_base_loss"] = llc_entry["master"]["base_loss"]
+                    row["llc_master_mean_loss_delta"] = llc_entry["master"]["mean_loss_delta"]
 
         return row
 
@@ -351,9 +457,11 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         mf.flush()
 
         for step in range(1, cfg.steps + 1):
+            model.train()
+            model.set_quant_step(step)
             optimizer.zero_grad(set_to_none=True)
             logits = model(train_x, apply_quant=True)
-            loss = loss_fn(logits, train_y)
+            loss = train_loss_fn(logits, train_y)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite training loss at step {step}: {loss.item()}")
             loss.backward()
@@ -402,6 +510,8 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         "resolved_quant": asdict(quant_cfg),
         "wall_time_sec": wall_time,
         "t_mem": t_mem,
+        "t_val25": t_val25,
+        "t_val75": t_val75,
         "t_grok": t_grok,
         "grokked": t_grok is not None,
         "best_val_acc": best_val_acc,
@@ -438,6 +548,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--task", type=str, default=None)
     parser.add_argument("--arch", type=str, default=None)
     parser.add_argument("--loss", type=str, default=None)
+    parser.add_argument("--dtype", type=str, default=None, choices=["float64", "float32"])
+    parser.add_argument(
+        "--allow-fp32-control",
+        action="store_true",
+        help="Explicit opt-in for float32 ONLY on the Softmax Collapse negative control.",
+    )
     parser.add_argument("--quant-mode", type=str, default=None)
     parser.add_argument("--k", type=int, default=None)
     parser.add_argument("--m", type=int, default=None)
@@ -461,6 +577,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         "task": args.task,
         "arch": args.arch,
         "loss": args.loss,
+        "dtype": args.dtype,
         "quant_mode": args.quant_mode,
         "k": args.k,
         "m": args.m,
@@ -481,6 +598,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         cfg.shuffled_labels = True
     if args.eval_llc:
         cfg.eval_llc = True
+    if args.allow_fp32_control:
+        cfg.allow_fp32_control = True
 
     summary = run_training(cfg)
     print(

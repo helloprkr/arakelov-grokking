@@ -11,7 +11,17 @@ import torch
 import torch.nn.functional as F
 
 
-def _require_float64(logits: torch.Tensor, name: str = "logits") -> None:
+def _require_float64(
+    logits: torch.Tensor,
+    name: str = "logits",
+    allow_fp32: bool = False,
+) -> None:
+    if allow_fp32:
+        if logits.dtype not in (torch.float64, torch.float32):
+            raise TypeError(
+                f"{name} must be torch.float64 or torch.float32 (allow_fp32=True) (got {logits.dtype})."
+            )
+        return
     if logits.dtype != torch.float64:
         raise TypeError(
             f"{name} must be torch.float64 (got {logits.dtype}); silent downgrade is forbidden."
@@ -22,18 +32,21 @@ def barron_cross_entropy(
     logits: torch.Tensor,
     targets: torch.Tensor,
     reduction: str = "mean",
+    allow_fp32: bool = False,
 ) -> torch.Tensor:
     """Verbatim Barron et al. (2026, arXiv:2610.31642v3) bug-free hard-target cross-entropy.
 
     Args:
-        logits: Tensor of shape (..., K) in torch.float64.
+        logits: Tensor of shape (..., K) in torch.float64 (or torch.float32 ONLY when
+            allow_fp32=True for the explicit Softmax Collapse negative control).
         targets: Integer tensor of shape (...) with values in [0, K-1].
         reduction: One of "mean", "sum", or "none".
+        allow_fp32: Must remain False everywhere except the explicit --allow-fp32-control ablation.
 
     Returns:
-        Scalar or per-example loss tensor in torch.float64.
+        Scalar or per-example loss tensor matching logits dtype.
     """
-    _require_float64(logits, "logits")
+    _require_float64(logits, "logits", allow_fp32=allow_fp32)
     if targets.dtype not in (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8):
         raise TypeError(f"targets must be an integer tensor (got {targets.dtype}).")
     targets_long = targets.to(torch.long)
@@ -91,7 +104,8 @@ def standard_cross_entropy(
     logits: torch.Tensor,
     targets: torch.Tensor,
     reduction: str = "mean",
+    allow_fp32: bool = False,
 ) -> torch.Tensor:
     """Standard PyTorch F.cross_entropy strictly as an ablation control for Softmax Collapse."""
-    _require_float64(logits, "logits")
+    _require_float64(logits, "logits", allow_fp32=allow_fp32)
     return F.cross_entropy(logits, targets.to(torch.long), reduction=reduction)

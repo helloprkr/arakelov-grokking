@@ -10,6 +10,11 @@ Modes:
   - "float_mantissa_ste_bounded" (H3a): IEEE-style mini-float with 1 sign + E exponent bits
     (default E=4, bias=7) + m explicit mantissa bits (B = 1 + E + m = 5 + m), matched to
     dyadic_ste(k, clamp_int_bits=2) via m = k - 2.
+  - "hard_threshold_ste" (Causal mechanism control 1): zeroes |w| < 2^{-(k+1)} with STE,
+    leaving |w| >= 2^{-(k+1)} continuous float64 (isolates dead-zone sparsity vs. 2-adic lattice).
+  - "matched_noise" (Causal mechanism control 2): adds deterministic per-step zero-mean
+    uniform noise U(-2^{-(k+1)}, +2^{-(k+1)}) (variance 2^{-2k}/12) in the forward pass
+    without lattice rounding or zeroing (isolates STE noise regularization).
 """
 
 from __future__ import annotations
@@ -25,6 +30,8 @@ VALID_QUANT_MODES = (
     "dyadic_ste",
     "float_mantissa_ste",
     "float_mantissa_ste_bounded",
+    "hard_threshold_ste",
+    "matched_noise",
 )
 
 
@@ -50,10 +57,13 @@ class QuantConfig:
     m: Optional[int] = None
     clamp_int_bits: Optional[int] = None
     exp_bits: int = 4
+    allow_fp32: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_QUANT_MODES:
             raise ValueError(f"Unknown quant mode {self.mode!r}; expected one of {VALID_QUANT_MODES}.")
+        if self.allow_fp32 and self.mode != "fp64":
+            raise ValueError("allow_fp32 is strictly restricted to unquantized mode='fp64' controls.")
         if self.mode == "dyadic_ste":
             if self.k is None:
                 raise ValueError("dyadic_ste requires integer fractional bit-depth k.")
@@ -67,6 +77,12 @@ class QuantConfig:
                 raise ValueError("float_mantissa_ste_bounded requires explicit mantissa bits m >= 0.")
             if self.exp_bits < 2:
                 raise ValueError("float_mantissa_ste_bounded requires exp_bits >= 2.")
+        elif self.mode == "hard_threshold_ste":
+            if self.k is None:
+                raise ValueError("hard_threshold_ste requires integer bit-depth k.")
+        elif self.mode == "matched_noise":
+            if self.k is None:
+                raise ValueError("matched_noise requires integer bit-depth k.")
 
 
 def _require_float64(w: torch.Tensor) -> None:
@@ -179,11 +195,63 @@ def float_mantissa_ste_bounded(w: torch.Tensor, m: int, exp_bits: int = 4) -> to
     return w + (q - w).detach()
 
 
-def quantize_weight(w: torch.Tensor, cfg: QuantConfig) -> torch.Tensor:
-    """Dispatch weight quantization according to cfg."""
+def hard_threshold_forward(w: torch.Tensor, k: int) -> torch.Tensor:
+    """Zero entries with |w| < 2^{-(k+1)}, leaving |w| >= 2^{-(k+1)} continuous float64."""
     _require_float64(w)
+    half_step = math.ldexp(1.0, -(int(k) + 1))
+    q = torch.where(w.abs() < half_step, torch.zeros_like(w), w)
+    if not torch.isfinite(q).all():
+        raise FloatingPointError("Non-finite value produced by hard_threshold_forward.")
+    return q
+
+
+def hard_threshold_ste(w: torch.Tensor, k: int) -> torch.Tensor:
+    """Dead-zone hard thresholding |w| < 2^{-(k+1)} -> 0 with Straight-Through Estimator."""
+    q = hard_threshold_forward(w.detach(), k=k)
+    return w + (q - w).detach()
+
+
+def matched_noise(
+    w: torch.Tensor,
+    k: int,
+    seed: Optional[int] = None,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Add deterministic zero-mean U(-2^{-(k+1)}, +2^{-(k+1)}) weight noise (var = 2^{-2k}/12).
+
+    Preserves exact STE / identity gradients (d(w + noise)/dw == 1) without lattice rounding
+    or dead-zone zeroing, isolating STE quantization-noise regularization.
+    """
+    _require_float64(w)
+    half_step = math.ldexp(1.0, -(int(k) + 1))
+    if generator is None and seed is not None:
+        generator = torch.Generator(device=w.device)
+        generator.manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
+    with torch.no_grad():
+        if generator is not None:
+            u = torch.rand(w.shape, dtype=torch.float64, device=w.device, generator=generator)
+        else:
+            u = torch.rand(w.shape, dtype=torch.float64, device=w.device)
+        noise = (2.0 * u - 1.0) * half_step
+    out = w + noise
+    if not torch.isfinite(out).all():
+        raise FloatingPointError("Non-finite value produced by matched_noise.")
+    return out
+
+
+def quantize_weight(
+    w: torch.Tensor,
+    cfg: QuantConfig,
+    seed: Optional[int] = None,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Dispatch weight quantization according to cfg."""
     if cfg.mode == "fp64":
+        if cfg.allow_fp32 and w.dtype == torch.float32:
+            return w
+        _require_float64(w)
         return w
+    _require_float64(w)
     if cfg.mode == "dyadic_ste":
         assert cfg.k is not None
         return dyadic_ste(w, k=cfg.k, clamp_int_bits=cfg.clamp_int_bits)
@@ -193,4 +261,10 @@ def quantize_weight(w: torch.Tensor, cfg: QuantConfig) -> torch.Tensor:
     if cfg.mode == "float_mantissa_ste_bounded":
         assert cfg.m is not None
         return float_mantissa_ste_bounded(w, m=cfg.m, exp_bits=cfg.exp_bits)
+    if cfg.mode == "hard_threshold_ste":
+        assert cfg.k is not None
+        return hard_threshold_ste(w, k=cfg.k)
+    if cfg.mode == "matched_noise":
+        assert cfg.k is not None
+        return matched_noise(w, k=cfg.k, seed=seed, generator=generator)
     raise ValueError(f"Unsupported quant mode: {cfg.mode!r}")

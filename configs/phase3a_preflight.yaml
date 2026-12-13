@@ -1,0 +1,230 @@
+# Phase 3A Pre-Flight Sweep (~25 runs, ~30-45 min on Colab A100 with --workers 4)
+# Validates 5 targeted scientific & engineering questions before the full Phase 3 sweep:
+#   (a) H2 long check: mod_add_97 Transformer wd=0, k in {2,3,4,5} + fp64 for 50k steps (seed=0)
+#   (b) Causal mechanism check: dyadic_ste vs hard_threshold_ste vs matched_noise (k in {4,5})
+#       vs fp64 on mod_add_97 Transformer wd=1.0, 20k steps (2 seeds)
+#   (c) s5_comp Transformer verification: fp64 vs dyadic_ste k=5, wd=1.0, 40k steps (seed=0)
+#   (d) Upgraded Softmax Collapse control: standard_ce vs barron_ce pairs at
+#       (i) float32 wd=1.0 (explicit allow_fp32_control=true) and (ii) float64 wd=0.0
+#   (e) SGLD gamma-sensitivity diagnostic (localization in {100, 300, 1000}) enabled on the
+#       two grokked checkpoints (dyadic k=4 seed=0 and fp64 seed=0) via llc_extra_localizations.
+
+defaults:
+  output_dir: runs
+  loss: barron_ce
+  dtype: float64
+  allow_fp32_control: false
+  optimizer: adamw
+  lr: 1.0e-3
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  log_every: 250
+  split_seed: 0
+  eval_llc: true
+  llc_at_milestones: true
+  llc_num_chains: 4
+  llc_lr: 1.5e-5
+  llc_localization: 1000.0
+  llc_num_burnin: 150
+  llc_num_draws: 250
+  save_checkpoint: true
+
+runs:
+  # =========================================================================
+  # (a) H2 Long Check (5 runs): mod_add_97 Transformer, wd=0.0, 50k steps
+  # Longest runs listed first for optimal 4-worker bin packing on A100.
+  # =========================================================================
+  - run_id: phase3a_h2__mod97_tf_dyadic_k2_wd0_s0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 2
+    weight_decay: 0.0
+    steps: 50000
+    seed: 0
+
+  - run_id: phase3a_h2__mod97_tf_dyadic_k3_wd0_s0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 3
+    weight_decay: 0.0
+    steps: 50000
+    seed: 0
+
+  - run_id: phase3a_h2__mod97_tf_dyadic_k4_wd0_s0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 4
+    weight_decay: 0.0
+    steps: 50000
+    seed: 0
+
+  - run_id: phase3a_h2__mod97_tf_dyadic_k5_wd0_s0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 0.0
+    steps: 50000
+    seed: 0
+
+  - run_id: phase3a_h2__mod97_tf_fp64_wd0_s0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: fp64
+    weight_decay: 0.0
+    steps: 50000
+    seed: 0
+
+  # =========================================================================
+  # (c) s5_comp Transformer Verification (2 runs): fp64 vs dyadic k=5, 40k steps
+  # =========================================================================
+  - run_id: phase3a_s5__s5_tf_fp64_wd1_s0
+    task: s5_comp
+    arch: transformer
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 40000
+    seed: 0
+    llc_lr: 1.0e-5
+    llc_localization: 1000.0
+
+  - run_id: phase3a_s5__s5_tf_dyadic_k5_wd1_s0
+    task: s5_comp
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 1.0
+    steps: 40000
+    seed: 0
+    llc_lr: 1.0e-5
+    llc_localization: 1000.0
+
+  # =========================================================================
+  # (d) Upgraded Softmax Collapse Control (4 runs): standard_ce vs barron_ce
+  #     (i) float32, wd=1.0 (explicit allow_fp32_control=true)
+  #     (ii) float64, wd=0.0 (where maxZ >> 36.7)
+  # =========================================================================
+  - run_id: phase3a_ctrl__mod97_tf_stdce_fp64_wd0_s0
+    task: mod_add_97
+    arch: transformer
+    loss: standard_ce
+    dtype: float64
+    quant_mode: fp64
+    weight_decay: 0.0
+    steps: 40000
+    seed: 0
+    eval_llc: false
+
+  - run_id: phase3a_ctrl__mod97_tf_barron_fp64_wd0_s0
+    task: mod_add_97
+    arch: transformer
+    loss: barron_ce
+    dtype: float64
+    quant_mode: fp64
+    weight_decay: 0.0
+    steps: 40000
+    seed: 0
+    eval_llc: false
+
+  - run_id: phase3a_ctrl__mod97_tf_stdce_fp32_wd1_s0
+    task: mod_add_97
+    arch: transformer
+    loss: standard_ce
+    dtype: float32
+    allow_fp32_control: true
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 20000
+    seed: 0
+    eval_llc: false
+
+  - run_id: phase3a_ctrl__mod97_tf_barron_fp32_wd1_s0
+    task: mod_add_97
+    arch: transformer
+    loss: barron_ce
+    dtype: float32
+    allow_fp32_control: true
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 20000
+    seed: 0
+    eval_llc: false
+
+  # =========================================================================
+  # (b) & (e) Causal Mechanism Check (14 runs) + SGLD gamma-sensitivity
+  #     mod_add_97 Transformer, wd=1.0, 20k steps, 2 seeds (0, 1):
+  #     dyadic_ste vs hard_threshold_ste vs matched_noise (k in {4, 5}) vs fp64.
+  #     gamma in {100, 300, 1000} evaluated on grokked checkpoints of dyadic k=4 & fp64 (seed=0).
+  # =========================================================================
+  - run_id: phase3a_mech__mod97_tf_dyadic_k4_wd1_s0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 4
+    weight_decay: 1.0
+    steps: 20000
+    seed: 0
+    llc_extra_localizations: [100.0, 300.0]
+
+  - run_id: phase3a_mech__mod97_tf_fp64_wd1_s0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 20000
+    seed: 0
+    llc_extra_localizations: [100.0, 300.0]
+
+  - run_id: phase3a_mech__mod97_tf_dyadic_k4_wd1_s1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 4
+    weight_decay: 1.0
+    steps: 20000
+    seed: 1
+
+  - run_id: phase3a_mech__mod97_tf_fp64_wd1_s1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 20000
+    seed: 1
+
+grids:
+  - prefix: phase3a_mech
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      quant_mode: dyadic_ste
+      k: 5
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      seed: [0, 1]
+
+  - prefix: phase3a_mech
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      quant_mode: hard_threshold_ste
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      k: [4, 5]
+      seed: [0, 1]
+
+  - prefix: phase3a_mech
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      quant_mode: matched_noise
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      k: [4, 5]
+      seed: [0, 1]

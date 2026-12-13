@@ -69,16 +69,35 @@ class BaseGrokModel(nn.Module):
     def __init__(self, quant_cfg: Optional[QuantConfig] = None) -> None:
         super().__init__()
         self.quant_cfg = quant_cfg if quant_cfg is not None else QuantConfig(mode="fp64")
+        self._quant_seed: int = 0
+        self._quant_step: int = 0
 
-    def _q(self, p: torch.Tensor, apply_quant: bool) -> torch.Tensor:
+    def set_quant_seed(self, seed: int) -> None:
+        self._quant_seed = int(seed)
+
+    def set_quant_step(self, step: int) -> None:
+        self._quant_step = int(step)
+
+    def _q(self, p: torch.Tensor, apply_quant: bool, param_idx: int = 0) -> torch.Tensor:
         if not apply_quant:
             return p
+        if self.quant_cfg.mode == "matched_noise":
+            if not self.training:
+                return p
+            step_seed = (
+                self._quant_seed * 1_000_003 + self._quant_step * 1009 + param_idx * 17
+            ) & 0x7FFFFFFFFFFFFFFF
+            return quantize_weight(p, self.quant_cfg, seed=step_seed)
         return quantize_weight(p, self.quant_cfg)
 
     def named_master_weights(self) -> Dict[str, torch.Tensor]:
         return {name: p.detach() for name, p in self.named_parameters()}
 
     def named_quantized_weights(self) -> Dict[str, torch.Tensor]:
+        if self.quant_cfg.mode == "matched_noise":
+            # matched_noise adds zero-mean forward perturbation during training only;
+            # weights themselves undergo no lattice rounding or dead-zone zeroing.
+            return self.named_master_weights()
         with torch.no_grad():
             return {
                 name: quantize_weight(p.detach(), self.quant_cfg).detach()
@@ -139,16 +158,16 @@ class GrokTransformer(BaseGrokModel):
         self.register_buffer("causal_mask", mask, persistent=False)
 
     def forward(self, tokens: torch.Tensor, apply_quant: bool = True) -> torch.Tensor:
-        """Forward pass on token indices (B, seq_len) -> logits (B, num_classes) in float64."""
-        w_e = self._q(self.W_E, apply_quant)
-        w_pos = self._q(self.W_pos, apply_quant)
-        w_q = self._q(self.W_Q, apply_quant)
-        w_k = self._q(self.W_K, apply_quant)
-        w_v = self._q(self.W_V, apply_quant)
-        w_o = self._q(self.W_O, apply_quant)
-        w_in = self._q(self.W_in, apply_quant)
-        w_out = self._q(self.W_out, apply_quant)
-        w_u = self._q(self.W_U, apply_quant)
+        """Forward pass on token indices (B, seq_len) -> logits (B, num_classes)."""
+        w_e = self._q(self.W_E, apply_quant, param_idx=0)
+        w_pos = self._q(self.W_pos, apply_quant, param_idx=1)
+        w_q = self._q(self.W_Q, apply_quant, param_idx=2)
+        w_k = self._q(self.W_K, apply_quant, param_idx=3)
+        w_v = self._q(self.W_V, apply_quant, param_idx=4)
+        w_o = self._q(self.W_O, apply_quant, param_idx=5)
+        w_in = self._q(self.W_in, apply_quant, param_idx=6)
+        w_out = self._q(self.W_out, apply_quant, param_idx=7)
+        w_u = self._q(self.W_U, apply_quant, param_idx=8)
 
         bsz, seq = tokens.shape
         x = w_e[tokens] + w_pos[:seq].unsqueeze(0)  # (B, T, d_model)
@@ -221,9 +240,9 @@ class GrokMLP(BaseGrokModel):
         )
 
     def forward(self, tokens: torch.Tensor, apply_quant: bool = True) -> torch.Tensor:
-        """Forward pass on token indices (B, >=2) -> logits (B, num_classes) in float64."""
-        w_1 = self._q(self.W_1, apply_quant)
-        w_2 = self._q(self.W_2, apply_quant)
+        """Forward pass on token indices (B, >=2) -> logits (B, num_classes)."""
+        w_1 = self._q(self.W_1, apply_quant, param_idx=0)
+        w_2 = self._q(self.W_2, apply_quant, param_idx=1)
         a = tokens[:, 0]
         b = tokens[:, 1]
         # Exact equivalent of one_hot([a, b]) @ W_1 without materializing dense one-hot vectors
