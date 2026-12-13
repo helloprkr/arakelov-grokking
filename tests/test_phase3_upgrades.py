@@ -162,7 +162,11 @@ def test_phase3_configs_and_notebook_valid() -> None:
         "float_mantissa_ste_bounded",
     }.issubset({r["quant_mode"] for r in full})
 
-    # Check Colab notebook is valid nbformat JSON
+    # Check Colab notebook is valid nbformat JSON and includes auto-unassign guard
     nb = json.loads((REPO_ROOT / "colab" / "run_phase3_a100.ipynb").read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) >= 8
+    full_cell = next(c for c in nb["cells"] if c.get("id") == "run-phase3-full")
+    full_src = "".join(full_cell["source"])
+    assert "AUTO_UNASSIGN_ON_COMPLETE = True" in full_src
+    assert "runtime.unassign()" in full_src
