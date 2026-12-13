@@ -44,3 +44,24 @@ We test two explicit matched bit-width controls under identical weight decay $\l
 - **Secondary model:** 2-layer ReLU MLP (`d_hidden=256`, no biases).
 - **Datasets (deterministic splits):** `mod_add_97` (30/70), `mod_add_77` (30/70), `s5_comp` (40/60), plus `mod_add_31` (30/70) for smoke/leakage verification.
 - **Canonical optimizer:** Full-batch AdamW (`lr=1e-3`, `betas=(0.9, 0.98)`, `eps=1e-8`, 40k steps).
+
+---
+
+## Post-Phase-3A Addendum (2026-12-13) — H5: Perturbation vs. Projective Height Mechanism Decomposition
+*Added strictly after completing Phase 3A Pre-Flight (25/25 runs on Colab A100, `configs/phase3a_preflight.yaml`) and prior to launching Phase 3B (`configs/full_grid.yaml`). All original preregistered hypotheses H1–H4 above remain unmodified from initial commit `bf803b2`.*
+
+### Phase 3A Empirical Motivation
+Phase 3A established four decisive pilot signals (zero NaNs across all 25 runs; exact determinism between `--workers 1` and `--workers 4`):
+1. **Mechanism decomposition (`mod_add_97`, $\lambda=1.0$):** `matched_noise` grokked fastest ($t_{\mathrm{grok}} \in [2250, 2500]$ at $k=4$; $[4000, 4750]$ at $k=5$) despite uncompressed $H_{\mathrm{layer}} \approx 450$, ahead of `dyadic_ste` ($[4250, 4500]$ at $k=4$; $[5000, 7000]$ at $k=5$, $H_{\mathrm{layer}} \approx 43\text{--}49$), whereas `hard_threshold_ste` ($[6000, 6500]$) barely improved over `fp64` ($[5750, 8250]$).
+2. **H2 monotonic ladder ($\lambda=0.0$, 50k steps, Barron FP64 CE):** Strictly monotonic test accuracy and LLC progression across $k$: `fp64` $6.7\%$ (LLC $78.7$) $\to$ $k=5$ $7.0\%$ ($59.4$) $\to$ $k=4$ $12.6\%$ ($47.1$) $\to$ $k=3$ $15.7\%$ ($14.3$) $\to$ $k=2$ $72.8\%$ (LLC $2.0$, $\max|z|=1664.2$).
+3. **Non-abelian `s5_comp` ($\lambda=1.0$, 40k steps):** `dyadic_ste` ($k=5$) grokked sharply to $100.0\%$ at step $35{,}000$, while `fp64` stayed at $0.8\%$ (chance).
+4. **Controls & SGLD calibration:** `standard_ce` in `float32` (`wd=1.0`) exhibited logit blow-up ($\max|z|=110.8$ vs $46.9$ for `barron_ce`). SGLD rank ordering held across $\gamma \in \{100, 300, 1000\}$, with $\gamma=300$ avoiding the post-grok $\approx 0.10$ saturation floor observed at $\gamma=1000$.
+
+### H5 (Perturbation vs. Projective Height Mechanism Decomposition)
+To disentangle whether fixed-point dyadic QAT accelerates and induces grokking via **(i) discrete 2-adic / projective Arakelov height compression**, **(ii) STE forward perturbation variance $\sigma^2 = 2^{-2k}/12$**, or **(iii) dead-zone weight sparsity**, Phase 3B tests three falsifiable mechanistic claims across 3 seeds:
+- **H5a (Regime $\lambda > 0$: Perturbation vs. Height Acceleration):** On `mod_add_97` ($\lambda=1.0$, $k \in \{3, 4, 5\}$), compare `dyadic_ste`, `matched_noise`, `hard_threshold_ste`, and `fp64`.
+  - *Discriminator:* If `matched_noise` consistently achieves equal or smaller $t_{\mathrm{grok}}$ than `dyadic_ste` while maintaining $H_{\mathrm{layer}} \approx 450 \gg H_{\mathrm{layer}}(\text{dyadic})$, then at $\lambda > 0$ grokking acceleration is primarily driven by implicit flatness / perturbation regularization rather than projective Arakelov height compression (and H1's predictive power across modes must be evaluated separately from within-dyadic $(\lambda, k)$ scaling).
+- **H5b (Regime $\lambda = 0$: Pure 2-adic Discretization vs. Unbounded Noise):** On `mod_add_97` ($\lambda=0.0$, 50k steps), compare `matched_noise` ($k \in \{2, 3\}$) directly against the `dyadic_ste` ladder ($k \in \{1, 2, 3, 4, 5, 8\}$, plus range-clamped $k=2, I=2$) and `fp64`.
+  - *Discriminator:* Tests whether `dyadic_ste`'s $\lambda=0$ generalization ladder ($72.8\%$ at $k=2$) is reproduced (or exceeded) by zero-mean noise alone (`matched_noise`), or whether discrete 2-adic lattice rounding / bounded range ($I=2$) is uniquely required when Archimedean weight decay is absent.
+- **H5c (Cross-Task & Cross-Architecture Mechanism Transfer):** Replicate the 4-way showdown (`fp64`, `dyadic_ste`, `matched_noise`, `hard_threshold_ste`) on non-abelian `s5_comp` (40k steps) and composite-modulus `mod_add_77` (20k steps), plus a 2-layer bias-free ReLU MLP check on `mod_add_97` (40k steps) and H3a/H3b bit-matched mini-float controls (`Q3.k` vs `E4M(k-2)`, unbounded `fmant`).
+  - *Discriminator:* Determines whether the sharp `s5_comp` grokking jump ($0.8\% \to 100.0\%$) and H3 fixed-vs-float divergence are replicated by `matched_noise` alone or exhibit task-/architecture-specific separation between stochastic perturbation and projective height compression.

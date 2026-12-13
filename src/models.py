@@ -204,8 +204,9 @@ class GrokTransformer(BaseGrokModel):
         return clone
 
     def compute_fourier_metrics(self, group_order: int) -> dict[str, float]:
-        w_e_q = self.named_quantized_weights()["W_E"][:group_order, :]
-        w_u_q = self.named_quantized_weights()["W_U"].transpose(0, 1)[:group_order, :]
+        q_weights = self.named_quantized_weights()
+        w_e_q = q_weights["W_E"][:group_order, :]
+        w_u_q = q_weights["W_U"].transpose(0, 1)[:group_order, :]
         emb_m = _compute_fourier_concentration(w_e_q)
         unemb_m = _compute_fourier_concentration(w_u_q)
         return {
@@ -261,8 +262,9 @@ class GrokMLP(BaseGrokModel):
         return clone
 
     def compute_fourier_metrics(self, group_order: int) -> dict[str, float]:
-        w_1_q = self.named_quantized_weights()["W_1"][:group_order, :]
-        w_2_q = self.named_quantized_weights()["W_2"].transpose(0, 1)[:group_order, :]
+        q_weights = self.named_quantized_weights()
+        w_1_q = q_weights["W_1"][:group_order, :]
+        w_2_q = q_weights["W_2"].transpose(0, 1)[:group_order, :]
         emb_m = _compute_fourier_concentration(w_1_q)
         unemb_m = _compute_fourier_concentration(w_2_q)
         return {

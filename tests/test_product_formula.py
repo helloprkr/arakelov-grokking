@@ -8,6 +8,8 @@ import pytest
 import torch
 
 from src.height import (
+    _decompose_nonzero_array_np,
+    _decompose_nonzero_dyadic,
     decomposed_height_stats,
     exact_arakelov_height_rational,
     network_height_stats,
@@ -108,3 +110,34 @@ def test_affine_height_and_error_guards() -> None:
         decomposed_height_stats(torch.tensor([1.0, float("nan")], dtype=torch.float64))
     with pytest.raises(ValueError):
         decomposed_height_stats(torch.tensor([1.0, float("inf")], dtype=torch.float64))
+
+
+def test_vectorized_decomposition_bit_exact_vs_scalar_reference() -> None:
+    """Vectorized IEEE-754 uint64 decomposition matches float.as_integer_ratio() bit-for-bit."""
+    import numpy as np
+
+    rng = np.random.default_rng(1234)
+    cases = [
+        # Subnormal float64 values (exp_bits == 0)
+        np.array([math.ldexp(1.0, -1074), -math.ldexp(3.0, -1074), math.ldexp(7.0, -1070)], dtype=np.float64),
+        # Mixed subnormal + normal + extreme max
+        np.array([math.ldexp(5.0, -1074), math.ldexp(-15.0, -500), math.ldexp(25.0, 900)], dtype=np.float64),
+        # Large tensor (> 64 elements) with common odd factor > 1 (triggers np.gcd.reduce fallback)
+        (np.round(rng.standard_normal(512) * 16.0) / 16.0) * 21.0,
+        # Random continuous float64 (triggers early-exit g == 1)
+        rng.standard_normal(1024).astype(np.float64),
+        # Dyadic k=4 with zeros removed
+        np.round(rng.standard_normal(1024) * 16.0) / 16.0,
+    ]
+    for arr in cases:
+        nz = arr[arr != 0.0]
+        e_min_vec, g_odd_vec = _decompose_nonzero_array_np(nz)
+        e_min_ref = None
+        g_odd_ref = 0
+        for v in nz.tolist():
+            m_odd, e = _decompose_nonzero_dyadic(v)
+            if e_min_ref is None or e < e_min_ref:
+                e_min_ref = e
+            g_odd_ref = math.gcd(g_odd_ref, m_odd)
+        assert e_min_vec == e_min_ref
+        assert g_odd_vec == g_odd_ref

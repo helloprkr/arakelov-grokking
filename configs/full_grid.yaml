@@ -1,14 +1,17 @@
-# Phase 3 Full Multi-Seed Sweep Grid (Colab A100 Native FP64)
-# DO NOT LAUNCH until Phase 3A pre-flight results are reviewed and approved by the user.
+# Phase 3B Tightened High-Signal Multi-Seed Sweep Grid (Colab A100 Native FP64)
+# Tightened from 390 runs -> 192 high-signal runs (51% reduction) following Phase 3A Pre-Flight.
+# Ordered longest-first (50k -> 40k -> 20k) for optimal 4-worker A100 bin packing.
 #
-# Smart step budgets:
-#   - High-lambda (wd >= 0.1) mod_add_97 & mod_add_77 Transformer runs: 20,000 steps
-#   - Low-lambda / wd = 0.0 mod_add_97 Transformer runs (H2, k in {2,3,4,5} + fp64): 50,000 steps
-#   - All s5_comp Transformer runs (H1, H2, H3a, H3b) and all 2-layer ReLU MLPs: 40,000 steps
-#   - Causal mechanism controls (hard_threshold_ste & matched_noise): 20,000 steps
-#   - Upgraded Softmax Collapse control: standard_ce vs barron_ce pairs at
-#       (a) float32 wd=1.0 (explicit allow_fp32_control=true, 20k steps)
-#       (b) float64 wd=0.0 (40k steps, where maxZ >> 36.7)
+# Key Phase 3B updates:
+#   - Transformer SGLD default llc_localization = 300.0 (verified zero explosions & clean drift
+#     at mem milestone; avoids the ~0.10 post-grok floor seen at gamma = 1000).
+#   - Full coverage of original preregistered H1-H4 + Post-Phase-3A Addendum H5:
+#       (a) 2D (lambda, k) grid on mod_add_97 TF: wd in {0.0, 0.1, 0.3, 1.0} x {2,3,4,5,8,fp64} (72 runs)
+#       (b) H2 + H5 wd=0 mechanism showdown on mod_add_97 TF, 50k steps (12 runs)
+#       (c) H5 wd=1 mechanism suite on mod_add_97 TF, 20k steps (18 new runs; dyadic & fp64 shared with (a))
+#       (d) Cross-task showdown on s5_comp (40k, 18 runs) and mod_add_77 (20k, 18 runs) (36 runs)
+#       (e) H3a/H3b bit-matched controls on mod_add_97 TF (24 runs) + 2L MLP check (40k, 18 runs)
+#           + 3-seed Softmax Collapse (fp32, 6 runs) & shuffled-label controls (6 runs) (54 runs)
 
 defaults:
   output_dir: runs
@@ -19,238 +22,213 @@ defaults:
   lr: 1.0e-3
   betas: [0.9, 0.98]
   eps: 1.0e-8
-  steps: 40000
+  steps: 20000
   log_every: 250
   split_seed: 0
   eval_llc: true
   llc_at_milestones: true
   llc_num_chains: 4
   llc_lr: 1.5e-5
-  llc_localization: 1000.0
+  llc_localization: 300.0
   llc_num_burnin: 150
   llc_num_draws: 250
   save_checkpoint: true
 
 grids:
-  # -------------------------------------------------------------------------
-  # H1: 2D (lambda, k) Phase Diagram — Primary 1-layer 4-head ReLU Transformer
-  # -------------------------------------------------------------------------
-  - prefix: full_h1_mod97
-    fixed:
-      task: mod_add_97
-      arch: transformer
-      quant_mode: dyadic_ste
-      steps: 20000
-    axes:
-      weight_decay: [0.1, 0.3, 1.0, 2.0]
-      k: [3, 4, 5, 6, 8]
-      seed: [0, 1, 2]
-
-  - prefix: full_h1_mod97
-    fixed:
-      task: mod_add_97
-      arch: transformer
-      quant_mode: fp64
-      steps: 20000
-    axes:
-      weight_decay: [0.1, 0.3, 1.0, 2.0]
-      seed: [0, 1, 2]
-
-  - prefix: full_h1_mod77
-    fixed:
-      task: mod_add_77
-      arch: transformer
-      quant_mode: dyadic_ste
-      steps: 20000
-    axes:
-      weight_decay: [0.1, 0.3, 1.0, 2.0]
-      k: [3, 4, 5, 6]
-      seed: [0, 1, 2]
-
-  - prefix: full_h1_mod77
-    fixed:
-      task: mod_add_77
-      arch: transformer
-      quant_mode: fp64
-      steps: 20000
-    axes:
-      weight_decay: [0.1, 0.3, 1.0, 2.0]
-      seed: [0, 1, 2]
-
-  - prefix: full_h1_s5
-    fixed:
-      task: s5_comp
-      arch: transformer
-      quant_mode: dyadic_ste
-      steps: 40000
-      llc_lr: 1.0e-5
-      llc_localization: 1000.0
-    axes:
-      weight_decay: [0.3, 1.0, 2.0]
-      k: [4, 5, 6, 8]
-      seed: [0, 1, 2]
-
-  - prefix: full_h1_s5
-    fixed:
-      task: s5_comp
-      arch: transformer
-      quant_mode: fp64
-      steps: 40000
-      llc_lr: 1.0e-5
-      llc_localization: 1000.0
-    axes:
-      weight_decay: [0.3, 1.0, 2.0]
-      seed: [0, 1, 2]
-
-  # -------------------------------------------------------------------------
-  # H2: Pure 2-adic Grokking at lambda = 0 (k in {2,3,4,5}, 50k steps on mod_add_97)
-  # -------------------------------------------------------------------------
-  - prefix: full_h2_mod97_adam1e3
+  # =========================================================================
+  # WAVE 1 (50k steps): (a) wd=0 slice of 2D grid + (b) H2/H5 wd=0 showdown
+  # =========================================================================
+  - prefix: p3b_h1_mod97
     fixed:
       task: mod_add_97
       arch: transformer
       quant_mode: dyadic_ste
       weight_decay: 0.0
-      lr: 1.0e-3
       steps: 50000
     axes:
-      k: [2, 3, 4, 5]
+      k: [2, 3, 4, 5, 8]
       seed: [0, 1, 2]
 
-  - prefix: full_h2_mod97_adam1e3
+  - prefix: p3b_h1_mod97
     fixed:
       task: mod_add_97
       arch: transformer
       quant_mode: fp64
       weight_decay: 0.0
-      lr: 1.0e-3
       steps: 50000
     axes:
       seed: [0, 1, 2]
 
-  - prefix: full_h2_mod97_adam3e4
+  - prefix: p3b_h2_mod97
     fixed:
       task: mod_add_97
       arch: transformer
-      quant_mode: dyadic_ste
+      quant_mode: matched_noise
       weight_decay: 0.0
-      lr: 3.0e-4
       steps: 50000
     axes:
-      k: [2, 3, 4, 5]
+      k: [2, 3]
       seed: [0, 1, 2]
 
-  - prefix: full_h2_mod97_sgd
+  - prefix: p3b_h2_mod97
     fixed:
       task: mod_add_97
       arch: transformer
       quant_mode: dyadic_ste
-      optimizer: sgd
-      momentum: 0.9
+      k: 1
       weight_decay: 0.0
-      lr: 1.0e-1
       steps: 50000
     axes:
-      k: [2, 3, 4, 5]
       seed: [0, 1, 2]
 
-  - prefix: full_h2_s5_adam1e3
-    fixed:
-      task: s5_comp
-      arch: transformer
-      quant_mode: dyadic_ste
-      weight_decay: 0.0
-      lr: 1.0e-3
-      steps: 40000
-      llc_lr: 1.0e-5
-      llc_localization: 1000.0
-    axes:
-      k: [2, 3, 4, 5]
-      seed: [0, 1, 2]
-
-  # -------------------------------------------------------------------------
-  # H3a (Matched total storage bits B: Q3.k vs E4M(k-2)) & H3b (m=k unbounded)
-  # -------------------------------------------------------------------------
-  - prefix: full_h3a_mod97_fixed
+  - prefix: p3b_h2_mod97
     fixed:
       task: mod_add_97
       arch: transformer
       quant_mode: dyadic_ste
+      k: 2
       clamp_int_bits: 2
-      steps: 20000
+      weight_decay: 0.0
+      steps: 50000
     axes:
-      weight_decay: [0.3, 1.0]
-      k: [3, 5, 7]
       seed: [0, 1, 2]
 
-  - prefix: full_h3a_mod97_float
-    fixed:
-      task: mod_add_97
-      arch: transformer
-      quant_mode: float_mantissa_ste_bounded
-      exp_bits: 4
-      steps: 20000
-    axes:
-      weight_decay: [0.3, 1.0]
-      m: [1, 3, 5]
-      seed: [0, 1, 2]
-
-  - prefix: full_h3b_mod97_float
-    fixed:
-      task: mod_add_97
-      arch: transformer
-      quant_mode: float_mantissa_ste
-      steps: 20000
-    axes:
-      weight_decay: [0.3, 1.0]
-      m: [3, 5, 7]
-      seed: [0, 1, 2]
-
-  - prefix: full_h3a_s5_fixed
+  # =========================================================================
+  # WAVE 2 (40k steps): (d1) s5_comp showdown + (e2) 2-layer MLP check
+  # =========================================================================
+  - prefix: p3b_s5
     fixed:
       task: s5_comp
       arch: transformer
-      quant_mode: dyadic_ste
-      clamp_int_bits: 2
+      quant_mode: fp64
       weight_decay: 1.0
       steps: 40000
       llc_lr: 1.0e-5
-      llc_localization: 1000.0
+      llc_localization: 300.0
     axes:
-      k: [5, 7]
       seed: [0, 1, 2]
 
-  - prefix: full_h3a_s5_float
+  - prefix: p3b_s5
     fixed:
       task: s5_comp
       arch: transformer
+      quant_mode: dyadic_ste
+      weight_decay: 1.0
+      steps: 40000
+      llc_lr: 1.0e-5
+      llc_localization: 300.0
+    axes:
+      k: [4, 5]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_s5
+    fixed:
+      task: s5_comp
+      arch: transformer
+      quant_mode: matched_noise
+      weight_decay: 1.0
+      steps: 40000
+      llc_lr: 1.0e-5
+      llc_localization: 300.0
+    axes:
+      k: [4, 5]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_s5
+    fixed:
+      task: s5_comp
+      arch: transformer
+      quant_mode: hard_threshold_ste
+      k: 5
+      weight_decay: 1.0
+      steps: 40000
+      llc_lr: 1.0e-5
+      llc_localization: 300.0
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3b_mlp_mod97
+    fixed:
+      task: mod_add_97
+      arch: mlp
+      quant_mode: fp64
+      weight_decay: 1.0
+      steps: 40000
+      llc_lr: 5.0e-4
+      llc_localization: 30.0
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3b_mlp_mod97
+    fixed:
+      task: mod_add_97
+      arch: mlp
+      quant_mode: dyadic_ste
+      weight_decay: 1.0
+      steps: 40000
+      llc_lr: 5.0e-4
+      llc_localization: 30.0
+    axes:
+      k: [4, 5]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_mlp_mod97
+    fixed:
+      task: mod_add_97
+      arch: mlp
+      quant_mode: matched_noise
+      weight_decay: 1.0
+      steps: 40000
+      llc_lr: 5.0e-4
+      llc_localization: 30.0
+    axes:
+      k: [4, 5]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_mlp_mod97
+    fixed:
+      task: mod_add_97
+      arch: mlp
       quant_mode: float_mantissa_ste_bounded
+      m: 3
       exp_bits: 4
       weight_decay: 1.0
       steps: 40000
-      llc_lr: 1.0e-5
-      llc_localization: 1000.0
+      llc_lr: 5.0e-4
+      llc_localization: 30.0
     axes:
-      m: [3, 5]
       seed: [0, 1, 2]
 
-  - prefix: full_h3b_s5_float
+  # =========================================================================
+  # WAVE 3 (20k steps):
+  #   (a) mod_add_97 2D (lambda, k) grid for wd in {0.1, 0.3, 1.0}
+  #   (c) H5 wd=1 mechanism suite (hard_threshold_ste & matched_noise, k in {3,4,5})
+  #   (d2) mod_add_77 cross-task showdown
+  #   (e1) H3a/H3b bit-matched controls (Q3.3/E4M1, Q3.5/E4M3, Q3.7/E4M5, fmant m=4,5)
+  #   (e3) Mandatory Negative Controls: Softmax Collapse (fp32) & Shuffled Labels
+  # =========================================================================
+  - prefix: p3b_h1_mod97
     fixed:
-      task: s5_comp
+      task: mod_add_97
       arch: transformer
-      quant_mode: float_mantissa_ste
-      weight_decay: 1.0
-      steps: 40000
-      llc_lr: 1.0e-5
-      llc_localization: 1000.0
+      quant_mode: dyadic_ste
+      steps: 20000
     axes:
-      m: [5, 7]
+      weight_decay: [0.1, 0.3, 1.0]
+      k: [2, 3, 4, 5, 8]
       seed: [0, 1, 2]
 
-  # -------------------------------------------------------------------------
-  # Causal Mechanism Controls: dead-zone sparsity vs STE noise regularization
-  # -------------------------------------------------------------------------
-  - prefix: full_mech_mod97
+  - prefix: p3b_h1_mod97
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      quant_mode: fp64
+      steps: 20000
+    axes:
+      weight_decay: [0.1, 0.3, 1.0]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_h5_mod97
     fixed:
       task: mod_add_97
       arch: transformer
@@ -258,96 +236,88 @@ grids:
       steps: 20000
     axes:
       quant_mode: [hard_threshold_ste, matched_noise]
+      k: [3, 4, 5]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_mod77
+    fixed:
+      task: mod_add_77
+      arch: transformer
+      quant_mode: fp64
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3b_mod77
+    fixed:
+      task: mod_add_77
+      arch: transformer
+      quant_mode: dyadic_ste
+      weight_decay: 1.0
+      steps: 20000
+    axes:
       k: [4, 5]
       seed: [0, 1, 2]
 
-  # -------------------------------------------------------------------------
-  # Secondary Architecture: 2-layer bias-free ReLU MLP on mod_add_97 (40k steps)
-  # -------------------------------------------------------------------------
-  - prefix: full_mlp_mod97
+  - prefix: p3b_mod77
     fixed:
-      task: mod_add_97
-      arch: mlp
-      quant_mode: dyadic_ste
-      steps: 40000
-      llc_lr: 5.0e-4
-      llc_localization: 30.0
-    axes:
-      weight_decay: [0.0, 0.3, 1.0]
-      k: [4, 5, 6]
-      seed: [0, 1, 2]
-
-  - prefix: full_mlp_mod97
-    fixed:
-      task: mod_add_97
-      arch: mlp
-      quant_mode: fp64
-      steps: 40000
-      llc_lr: 5.0e-4
-      llc_localization: 30.0
-    axes:
-      weight_decay: [0.0, 0.3, 1.0]
-      seed: [0, 1, 2]
-
-  - prefix: full_mlp_mod97_h3b
-    fixed:
-      task: mod_add_97
-      arch: mlp
-      quant_mode: float_mantissa_ste
-      m: 5
-      steps: 40000
-      llc_lr: 5.0e-4
-      llc_localization: 30.0
-    axes:
-      weight_decay: [0.0, 0.3, 1.0]
-      seed: [0, 1, 2]
-
-  - prefix: full_mlp_mod97_h3a
-    fixed:
-      task: mod_add_97
-      arch: mlp
-      quant_mode: float_mantissa_ste_bounded
-      m: 3
-      exp_bits: 4
-      steps: 40000
-      llc_lr: 5.0e-4
-      llc_localization: 30.0
-    axes:
-      weight_decay: [0.0, 0.3, 1.0]
-      seed: [0, 1, 2]
-
-  # -------------------------------------------------------------------------
-  # Mandatory Negative Controls:
-  #   #1 Shuffled labels (mod_add_97)
-  #   #2 Softmax Collapse: standard_ce vs barron_ce pairs at
-  #      (a) float32 wd=1.0 (allow_fp32_control=true) and (b) float64 wd=0.0
-  # -------------------------------------------------------------------------
-  - prefix: full_ctrl_shuffled
-    fixed:
-      task: mod_add_97
+      task: mod_add_77
       arch: transformer
-      shuffled_labels: true
-      quant_mode: fp64
+      quant_mode: matched_noise
+      weight_decay: 1.0
       steps: 20000
-      eval_llc: false
     axes:
-      weight_decay: [0.0, 1.0]
+      k: [4, 5]
       seed: [0, 1, 2]
 
-  - prefix: full_ctrl_shuffled
+  - prefix: p3b_mod77
     fixed:
-      task: mod_add_97
+      task: mod_add_77
       arch: transformer
-      shuffled_labels: true
-      quant_mode: dyadic_ste
+      quant_mode: hard_threshold_ste
       k: 5
+      weight_decay: 1.0
       steps: 20000
-      eval_llc: false
     axes:
-      weight_decay: [0.0, 1.0]
       seed: [0, 1, 2]
 
-  - prefix: full_ctrl_softmax_fp32
+  - prefix: p3b_h3a_mod97_fixed
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      quant_mode: dyadic_ste
+      clamp_int_bits: 2
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      k: [3, 5, 7]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_h3a_mod97_float
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      quant_mode: float_mantissa_ste_bounded
+      exp_bits: 4
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      m: [1, 3, 5]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_h3b_mod97_float
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      quant_mode: float_mantissa_ste
+      weight_decay: 1.0
+      steps: 20000
+    axes:
+      m: [4, 5]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_ctrl_softmax_fp32
     fixed:
       task: mod_add_97
       arch: transformer
@@ -361,15 +331,27 @@ grids:
       loss: [standard_ce, barron_ce]
       seed: [0, 1, 2]
 
-  - prefix: full_ctrl_softmax_fp64
+  - prefix: p3b_ctrl_shuffled
     fixed:
       task: mod_add_97
       arch: transformer
-      dtype: float64
+      shuffled_labels: true
       quant_mode: fp64
-      weight_decay: 0.0
-      steps: 40000
+      weight_decay: 1.0
+      steps: 20000
       eval_llc: false
     axes:
-      loss: [standard_ce, barron_ce]
+      seed: [0, 1, 2]
+
+  - prefix: p3b_ctrl_shuffled
+    fixed:
+      task: mod_add_97
+      arch: transformer
+      shuffled_labels: true
+      quant_mode: dyadic_ste
+      k: 5
+      weight_decay: 1.0
+      steps: 20000
+      eval_llc: false
+    axes:
       seed: [0, 1, 2]

@@ -85,6 +85,18 @@ class QuantConfig:
                 raise ValueError("matched_noise requires integer bit-depth k.")
 
 
+_INT64_SCALAR_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _cached_int64_scalar(val: int, device: torch.device) -> torch.Tensor:
+    key = (device, int(val))
+    t = _INT64_SCALAR_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(int(val), dtype=torch.int64, device=device)
+        _INT64_SCALAR_CACHE[key] = t
+    return t
+
+
 def _require_float64(w: torch.Tensor) -> None:
     if w.dtype != torch.float64:
         raise TypeError(f"Weights must be torch.float64 (got {w.dtype}).")
@@ -97,8 +109,8 @@ def dyadic_quantize_forward(
 ) -> torch.Tensor:
     """Exact forward quantization onto 2^-k Z (with optional signed fixed-point clamp)."""
     _require_float64(w)
-    k_tensor = torch.tensor(int(k), dtype=torch.int64, device=w.device)
-    neg_k_tensor = torch.tensor(-int(k), dtype=torch.int64, device=w.device)
+    k_tensor = _cached_int64_scalar(int(k), w.device)
+    neg_k_tensor = _cached_int64_scalar(-int(k), w.device)
     q = torch.ldexp(torch.round(torch.ldexp(w, k_tensor)), neg_k_tensor)
     if clamp_int_bits is not None:
         bound = float(2 ** int(clamp_int_bits))
@@ -130,8 +142,8 @@ def float_mantissa_quantize_forward(w: torch.Tensor, m: int) -> torch.Tensor:
         raise ValueError(f"m must be >= 0 (got {m}).")
     # w == mant * 2^exp with |mant| in [0.5, 1.0) for nonzero w, and (0, 0) for w == 0.
     mant, exp = torch.frexp(w)
-    shift_up = torch.tensor(int(m) + 1, dtype=torch.int64, device=w.device)
-    shift_down = torch.tensor(-(int(m) + 1), dtype=torch.int64, device=w.device)
+    shift_up = _cached_int64_scalar(int(m) + 1, w.device)
+    shift_down = _cached_int64_scalar(-(int(m) + 1), w.device)
     q_mant = torch.ldexp(torch.round(torch.ldexp(mant, shift_up)), shift_down)
     q = torch.ldexp(q_mant, exp.to(torch.int64))
     q = torch.where(w == 0.0, torch.zeros_like(q), q)

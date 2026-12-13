@@ -456,6 +456,7 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         mf.write(json.dumps(last_row, sort_keys=True) + "\n")
         mf.flush()
 
+        params = list(model.parameters())
         for step in range(1, cfg.steps + 1):
             model.train()
             model.set_quant_step(step)
@@ -466,21 +467,22 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
                 raise FloatingPointError(f"Non-finite training loss at step {step}: {loss.item()}")
             loss.backward()
 
-            grad_sq = 0.0
-            for p in model.parameters():
-                if p.grad is not None:
-                    if not torch.isfinite(p.grad).all():
-                        raise FloatingPointError(f"Non-finite gradient at step {step}.")
-                    grad_sq += float(p.grad.detach().square().sum().item())
-            grad_norm = math.sqrt(grad_sq)
+            grads = [p.grad for p in params if p.grad is not None]
+            if grads and not torch.stack([torch.isfinite(g).all() for g in grads]).all():
+                raise FloatingPointError(f"Non-finite gradient at step {step}.")
+
+            should_log = (step % cfg.log_every == 0) or (step == cfg.steps) or (step in explicit_llc_steps)
+            if should_log:
+                grad_sq = sum(float(g.detach().square().sum().item()) for g in grads)
+                grad_norm = math.sqrt(grad_sq)
+            else:
+                grad_norm = 0.0
 
             optimizer.step()
 
-            for p in model.parameters():
-                if not torch.isfinite(p).all():
-                    raise FloatingPointError(f"Non-finite weight after step {step}.")
+            if not torch.stack([torch.isfinite(p).all() for p in params]).all():
+                raise FloatingPointError(f"Non-finite weight after step {step}.")
 
-            should_log = (step % cfg.log_every == 0) or (step == cfg.steps) or (step in explicit_llc_steps)
             if should_log:
                 last_row = _evaluate(step, grad_norm=grad_norm)
                 mf.write(json.dumps(last_row, sort_keys=True) + "\n")

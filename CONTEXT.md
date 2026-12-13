@@ -39,6 +39,16 @@
     uv run python scripts/run_sweep.py --config configs/pilot_grid.yaml --workers 8
   ```
 
-### Cloud Colab A100 (Phase 3 — Awaits User Confirmation)
-- Native hardware FP64 Tensor Cores (`--device cuda`, `float64`).
-- Full multi-seed 2D sweep (`configs/full_grid.yaml`) runs only after Gate 1 (`pytest tests/ -v` 100% green) and Phase 2 local pilot verification are approved by the user.
+### Cloud Colab A100 (Phase 3)
+- Native hardware FP64 Tensor Cores (`--device cuda`, `float64`), `--workers 4` with deterministic `CUBLAS_WORKSPACE_CONFIG=:4096:8` (verified bit-exact `max_abs_diff = 0.000e+00` vs `--workers 1`, `1.65×` throughput speedup).
+- **Phase 3A Pre-Flight (25/25 completed cleanly on A100):** Validated H2 monotonic `wd=0` ladder (`fp64` 6.7% → `k=2` 72.8%), sharp non-abelian `s5_comp` grokking (`dyadic_ste k=5` 100.0% at step 35k vs `fp64` 0.8%), `fp32` Softmax Collapse control (`maxZ=110.8` vs `46.9`), H5 mechanism signal (`matched_noise` fastest at `wd=1.0` despite uncompressed `H_layer ≈ 450`), and SGLD $\gamma$-sensitivity across $\gamma \in \{100, 300, 1000\}$.
+- **Phase 3B SGLD Localization Default (`llc_localization = 300.0` for Transformers):**
+  - Rationale: Phase 3A $\gamma$-sensitivity showed consistent LLC rank ordering across $\gamma \in \{100, 300, 1000\}$ on grokked checkpoints, while $\gamma = 1000$ compressed post-grok LLCs down to an $\approx 0.10$ saturation floor (`fp64` final LLC $\approx 0.06$). Lowering to $\gamma = 300.0$ cleanly lifts post-grok resolution off the floor without instability.
+  - Local `mem`-milestone verification (step 250, exact reproduction of saved pilot checkpoints on `mod_add_97` Transformer, `wd=1.0`, `llc_lr=1.5e-5`, 4 chains):
+    - `dyadic_k4` at `mem`: $\gamma=1000 \Rightarrow \text{LLC}=233.76 \pm 2.66$ (`drift=0.025`, `exploded=False`); $\gamma=300 \Rightarrow \text{LLC}=579.22 \pm 4.45$ (`drift=0.191`, `dist=22.55`, `max_dL=1.94`, `exploded=False`).
+    - `fp64` at `mem`: $\gamma=1000 \Rightarrow \text{LLC}=213.85 \pm 0.79$ (`drift=0.010`, `exploded=False`); $\gamma=300 \Rightarrow \text{LLC}=590.53 \pm 2.60$ (`drift=0.193`, `dist=22.54`, `max_dL=1.98`, `exploded=False`).
+  - Therefore `llc_localization = 300.0` is locked as the Phase 3B Transformer default (both `mod_add_97`/`mod_add_77` at `llc_lr=1.5e-5` and `s5_comp` at `llc_lr=1.0e-5`), while 2-layer MLPs retain their calibrated `llc_lr=5.0e-4, llc_localization=30.0`.
+- **Pre-Phase-3B Performance Engineering (100% bit-exact):**
+  - Vectorized `src/height.py` via IEEE-754 `uint64` bit-level `e_min` extraction, early-exit `math.gcd` with compiled C `np.gcd.reduce` fallback, and `np.ldexp` Frobenius scaling: **76×–93× speedup** on `network_height_stats` (`385 ms → 4.1 ms` on `fp64`, `250 ms → 3.3 ms` on `dyadic_ste k=4`).
+  - Cached device `int64` exponent scalars in `src/quant.py` (eliminating 18 per-step H2D copies in `dyadic_ste`), batched per-step finiteness syncs and gated `grad_norm` computation to log steps in `src/train.py`, and deduplicated `named_quantized_weights()` calls in `compute_fourier_metrics`.
+- **Phase 3B Tightened Full Grid (`configs/full_grid.yaml`):** Reduced from 390 runs to high-signal multi-seed coverage of H1–H5 (ordered longest-first for optimal 4-worker A100 bin packing); awaits user sign-off before Colab launch.

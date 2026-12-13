@@ -135,16 +135,32 @@ def test_phase3_configs_and_notebook_valid() -> None:
     assert len(fp32_runs) == 2
     assert all(r.get("allow_fp32_control") is True for r in fp32_runs)
 
-    # Check full_grid smart step budgets
+    # Check Phase 3B tightened full_grid smart step budgets & gamma=300 default
     full = expand_sweep_config(REPO_ROOT / "configs" / "full_grid.yaml")
-    assert len(full) >= 350
+    assert 150 <= len(full) <= 200
     for r in full:
         if r["arch"] == "transformer" and r["task"] in ("mod_add_97", "mod_add_77") and r["weight_decay"] >= 0.1:
             assert r["steps"] == 20000, f"Expected 20k steps for {r['run_id']}, got {r['steps']}"
         if r["arch"] == "transformer" and r["task"] == "mod_add_97" and r["weight_decay"] == 0.0 and not r.get("shuffled_labels"):
-            assert r["steps"] in (40000, 50000), f"Unexpected steps for {r['run_id']}: {r['steps']}"
+            assert r["steps"] == 50000, f"Expected 50k steps for {r['run_id']}, got {r['steps']}"
         if r["arch"] == "mlp" or r["task"] == "s5_comp":
             assert r["steps"] == 40000, f"Expected 40k steps for {r['run_id']}, got {r['steps']}"
+        if r["arch"] == "transformer" and r.get("eval_llc", True):
+            assert r["llc_localization"] == 300.0, f"Expected gamma=300 for {r['run_id']}, got {r['llc_localization']}"
+        if r["arch"] == "mlp" and r.get("eval_llc", True):
+            assert r["llc_localization"] == 30.0, f"Expected gamma=30 for {r['run_id']}, got {r['llc_localization']}"
+
+    # Verify all required Phase 3B modes and tasks are represented
+    assert {r["task"] for r in full} == {"mod_add_97", "mod_add_77", "s5_comp"}
+    assert {r["arch"] for r in full} == {"transformer", "mlp"}
+    assert {
+        "fp64",
+        "dyadic_ste",
+        "matched_noise",
+        "hard_threshold_ste",
+        "float_mantissa_ste",
+        "float_mantissa_ste_bounded",
+    }.issubset({r["quant_mode"] for r in full})
 
     # Check Colab notebook is valid nbformat JSON
     nb = json.loads((REPO_ROOT / "colab" / "run_phase3_a100.ipynb").read_text(encoding="utf-8"))

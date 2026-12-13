@@ -18,9 +18,18 @@ from __future__ import annotations
 import math
 from typing import Iterable, Mapping, Sequence
 
+import numpy as np
 import torch
 
 _LOG2 = math.log(2.0)
+_ABS_MASK_U64 = np.uint64(0x7FFFFFFFFFFFFFFF)
+_FRAC_MASK_U64 = np.uint64((1 << 52) - 1)
+_IMPLICIT_BIT_U64 = np.uint64(1 << 52)
+_SHIFT_52_U64 = np.uint64(52)
+_ONE_U64 = np.uint64(1)
+_ZERO_U64 = np.uint64(0)
+_EXP_BIAS_U64 = np.uint64(1023)
+_GCD_PREFIX_LEN = 64
 
 
 def _decompose_nonzero_dyadic(x: float) -> tuple[int, int]:
@@ -39,27 +48,74 @@ def _decompose_nonzero_dyadic(x: float) -> tuple[int, int]:
     return m_odd, e
 
 
-def _stable_log_frobenius_parts(values: Sequence[float], extra_one: bool = False) -> tuple[float, int]:
-    """Return (log_mantissa_norm, exp2) such that log(||v||_2) == log_mantissa_norm + exp2 * log(2).
+def _decompose_nonzero_array_np(nz: np.ndarray) -> tuple[int, int]:
+    """Bit-exact vectorized IEEE-754 binary64 decomposition returning (e_min, g_odd).
 
-    Factoring out the exact integer exponent `exp2` of max(|v_i|) via math.frexp avoids
-    catastrophic cancellation when adding k_eff * log(2) in h_Ar(W) across extreme scales
-    (e.g. 2^-300 .. 2^+300), achieving bit-exact power-of-2 Product Formula invariance.
+    For every finite nonzero float64 value x:
+      - Normal (exp_bits > 0):    |x| = (2^52 + frac) * 2^(exp_bits - 1075)
+      - Subnormal (exp_bits == 0): |x| = frac * 2^(-1074)
+    Writing |x| = M * 2^e_base with 1 <= M < 2^53, the lowest set bit lsb = M & (-M) is an
+    exact power of 2 in {2^0, ..., 2^52}, so converting lsb to float64 recovers tz(M) exactly
+    from its IEEE-754 exponent field. Then e = e_base + tz and m_odd = M >> tz.
+
+    `g_odd = gcd({m_odd})` early-exits as soon as g == 1 (typically in 2-5 elements) and falls
+    back to compiled C `np.gcd.reduce` if the prefix shares a common odd factor > 1.
     """
-    max_abs = 1.0 if extra_one else 0.0
-    for v in values:
-        av = abs(v)
-        if av > max_abs:
-            max_abs = av
+    arr = np.ascontiguousarray(nz, dtype=np.float64)
+    bits = arr.view(np.uint64) & _ABS_MASK_U64
+    exp_bits = bits >> _SHIFT_52_U64
+    frac = bits & _FRAC_MASK_U64
+    is_normal = exp_bits > _ZERO_U64
+
+    M = np.where(is_normal, frac | _IMPLICIT_BIT_U64, frac)
+    e_base = np.where(is_normal, exp_bits.astype(np.int64) - np.int64(1075), np.int64(-1074))
+
+    lsb = M & (~M + _ONE_U64)
+    tz_u64 = (lsb.astype(np.float64).view(np.uint64) >> _SHIFT_52_U64) - _EXP_BIAS_U64
+    tz = tz_u64.astype(np.int64)
+
+    e_min = int((e_base + tz).min())
+
+    # Early-exit gcd on prefix; avoids shifting the entire array when g_odd hits 1 immediately.
+    prefix_n = min(_GCD_PREFIX_LEN, M.size)
+    m_odd_prefix = (M[:prefix_n] >> tz_u64[:prefix_n]).astype(np.int64)
+    g_odd = 0
+    for m_val in m_odd_prefix.tolist():
+        g_odd = math.gcd(g_odd, m_val)
+        if g_odd == 1:
+            return e_min, 1
+
+    if M.size > prefix_n:
+        m_odd_rest = (M[prefix_n:] >> tz_u64[prefix_n:]).astype(np.int64)
+        g_odd = math.gcd(g_odd, int(np.gcd.reduce(m_odd_rest)))
+    return e_min, g_odd
+
+
+def _stable_log_frobenius_parts_np(nz: np.ndarray, extra_one: bool = False) -> tuple[float, int]:
+    """Return (log_scaled_norm, exp2) such that log(||v||_2) == log_scaled_norm + exp2 * log(2).
+
+    Factoring out the exact power-of-2 exponent `e_s` of max(|v_i|) via math.frexp and rescaling
+    with exact bit-level np.ldexp(nz, -e_s) achieves zero rounding error on power-of-2 rescalings
+    and works without overflow/underflow across the entire float64 range (including subnormals).
+    """
+    max_abs = float(np.abs(nz).max())
+    if extra_one and 1.0 > max_abs:
+        max_abs = 1.0
     if max_abs == 0.0:
         raise ValueError("Cannot compute log Frobenius norm of an all-zero tensor.")
-    m_s, e_s = math.frexp(max_abs)  # max_abs == m_s * 2^e_s exactly, m_s in [0.5, 1.0)
-    inv = 1.0 / max_abs
-    sq_sum = (inv * inv) if extra_one else 0.0
-    for v in values:
-        r = v * inv
-        sq_sum += r * r
-    return math.log(m_s) + 0.5 * math.log(sq_sum), e_s
+    _, e_s = math.frexp(max_abs)  # max_abs == m_s * 2^e_s with m_s in [0.5, 1.0)
+    scaled = np.ldexp(nz, -e_s)
+    sq_sum = float(np.dot(scaled, scaled))
+    if extra_one:
+        one_scaled = math.ldexp(1.0, -e_s)
+        sq_sum += one_scaled * one_scaled
+    return 0.5 * math.log(sq_sum), e_s
+
+
+def _stable_log_frobenius_parts(values: Sequence[float], extra_one: bool = False) -> tuple[float, int]:
+    """Return (log_scaled_norm, exp2) such that log(||v||_2) == log_scaled_norm + exp2 * log(2)."""
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    return _stable_log_frobenius_parts_np(arr, extra_one=extra_one)
 
 
 def _stable_log_frobenius(values: Sequence[float], extra_one: bool = False) -> float:
@@ -107,29 +163,18 @@ def exact_arakelov_height_rational(
     return 0.5 * math.log(sq_sum)
 
 
-def decomposed_height_stats(
-    W: torch.Tensor,
+def _decomposed_height_stats_from_np(
+    w_np: np.ndarray,
     M_int: torch.Tensor | None = None,
     k: int | None = None,
     allow_zero: bool = False,
 ) -> dict[str, float | int | bool]:
-    """Compute exact projective and affine Arakelov height decomposition for tensor W.
+    """Internal vectorized exact height decomposition on a flat finite float64 NumPy array."""
+    n_params = int(w_np.size)
+    nonzeros = w_np[w_np != 0.0]
+    n_nonzero = int(nonzeros.size)
 
-    Uses exact float.as_integer_ratio() decomposition on W so it works identically for
-    dyadic_ste, float_mantissa_ste (arbitrary exponent range), and fp64 weights without
-    int64 overflow. If M_int and k are provided, verifies consistency when k is finite.
-    """
-    if not isinstance(W, torch.Tensor):
-        raise TypeError(f"W must be a torch.Tensor (got {type(W)}).")
-    if not torch.isfinite(W).all():
-        raise ValueError("Non-finite value (NaN or Inf) encountered in weight tensor W.")
-
-    w_cpu = W.detach().cpu().to(torch.float64).reshape(-1)
-    n_params = int(w_cpu.numel())
-    vals = w_cpu.tolist()
-    nonzeros = [v for v in vals if v != 0.0]
-
-    if not nonzeros:
+    if n_nonzero == 0:
         if not allow_zero:
             raise ValueError("Projective Arakelov height is undefined for an all-zero tensor.")
         return {
@@ -149,18 +194,9 @@ def decomposed_height_stats(
             "affine_height_bits": 0.0,
         }
 
-    e_min: int | None = None
-    g_odd = 0
-    for v in nonzeros:
-        m_odd, e = _decompose_nonzero_dyadic(v)
-        if e_min is None or e < e_min:
-            e_min = e
-        if g_odd != 1:
-            g_odd = math.gcd(g_odd, m_odd)
-
-    assert e_min is not None
+    e_min, g_odd = _decompose_nonzero_array_np(nonzeros)
     k_eff = -e_min
-    log_m_inf, e_s_inf = _stable_log_frobenius_parts(nonzeros, extra_one=False)
+    log_m_inf, e_s_inf = _stable_log_frobenius_parts_np(nonzeros, extra_one=False)
     log_norm_inf = log_m_inf + float(e_s_inf) * _LOG2
     log_norm_2 = float(k_eff) * _LOG2
     log_odd_gcd_corr = -math.log(g_odd)
@@ -175,7 +211,7 @@ def decomposed_height_stats(
     h_ar_per_param_bits = (log_m_inf + log_odd_gcd_corr - half_log_n) / _LOG2 + float(net_pow2)
 
     # Affine height h_Ar([1 : W]): appending 1 = 1 * 2^0 forces e_min_aff = min(0, e_min) and g_odd_aff = 1.
-    log_m_aff, e_s_aff = _stable_log_frobenius_parts(nonzeros, extra_one=True)
+    log_m_aff, e_s_aff = _stable_log_frobenius_parts_np(nonzeros, extra_one=True)
     k_eff_aff = max(0, k_eff)
     net_pow2_aff = e_s_aff + k_eff_aff
     affine_height = log_m_aff + float(net_pow2_aff) * _LOG2
@@ -192,7 +228,7 @@ def decomposed_height_stats(
     return {
         "is_zero": False,
         "n_params": n_params,
-        "n_nonzero": len(nonzeros),
+        "n_nonzero": n_nonzero,
         "k_eff": int(k_eff),
         "e_min": int(e_min),
         "log_norm_inf": float(log_norm_inf),
@@ -205,6 +241,27 @@ def decomposed_height_stats(
         "affine_height": float(affine_height),
         "affine_height_bits": float(affine_height_bits),
     }
+
+
+def decomposed_height_stats(
+    W: torch.Tensor,
+    M_int: torch.Tensor | None = None,
+    k: int | None = None,
+    allow_zero: bool = False,
+) -> dict[str, float | int | bool]:
+    """Compute exact projective and affine Arakelov height decomposition for tensor W.
+
+    Uses bit-exact vectorized IEEE-754 binary64 decomposition on W so it works identically for
+    dyadic_ste, float_mantissa_ste (arbitrary exponent range), and fp64 weights without
+    int64 overflow. If M_int and k are provided, verifies consistency when k is finite.
+    """
+    if not isinstance(W, torch.Tensor):
+        raise TypeError(f"W must be a torch.Tensor (got {type(W)}).")
+    if not torch.isfinite(W).all():
+        raise ValueError("Non-finite value (NaN or Inf) encountered in weight tensor W.")
+
+    w_np = W.detach().cpu().to(torch.float64).reshape(-1).numpy()
+    return _decomposed_height_stats_from_np(w_np, M_int=M_int, k=k, allow_zero=allow_zero)
 
 
 def network_height_stats(
@@ -242,14 +299,19 @@ def network_height_stats(
     max_k_eff = None
 
     per_layer: dict[str, dict[str, float | int | bool]] = {}
-    flat_chunks: list[torch.Tensor] = []
+    flat_chunks: list[np.ndarray] = []
 
     for name, w in items:
-        stats = decomposed_height_stats(w, allow_zero=True)
+        if not isinstance(w, torch.Tensor):
+            raise TypeError(f"Weight {name!r} must be a torch.Tensor (got {type(w)}).")
+        if not torch.isfinite(w).all():
+            raise ValueError(f"Non-finite value (NaN or Inf) encountered in weight tensor {name!r}.")
+        w_np = w.detach().cpu().to(torch.float64).reshape(-1).numpy()
+        stats = _decomposed_height_stats_from_np(w_np, allow_zero=True)
         n_p = int(stats["n_params"])
         total_params += n_p
         total_nonzero += int(stats["n_nonzero"])
-        flat_chunks.append(w.detach().cpu().to(torch.float64).reshape(-1))
+        flat_chunks.append(w_np)
 
         if stats["is_zero"]:
             n_zero_layers += 1
@@ -267,8 +329,8 @@ def network_height_stats(
         if include_per_layer:
             per_layer[name] = stats
 
-    global_vec = torch.cat(flat_chunks, dim=0)
-    global_stats = decomposed_height_stats(global_vec, allow_zero=True)
+    global_vec = np.concatenate(flat_chunks, axis=0)
+    global_stats = _decomposed_height_stats_from_np(global_vec, allow_zero=True)
 
     denom = max(total_params, 1)
     result: dict[str, float | int | dict] = {
