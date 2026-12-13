@@ -1,0 +1,301 @@
+# Phase 2 Local Pilot & Calibration Grid (Lane D)
+# Covers H1, H2 (incl. lr=3e-4 & SGD+mom ablations), H3a (Q3.5 vs E4M3), H3b (m=5),
+# H4 (calibrated SGLD LLC at milestones + W_master basin check), all 3 tasks
+# (mod_add_97, mod_add_77, s5_comp), both architectures (GrokTransformer, GrokMLP),
+# and both mandatory negative controls (shuffled labels, standard_ce vs barron_ce).
+
+defaults:
+  output_dir: runs
+  loss: barron_ce
+  optimizer: adamw
+  lr: 1.0e-3
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  seed: 0
+  split_seed: 0
+  eval_llc: true
+  llc_at_milestones: true
+  llc_num_chains: 4
+  save_checkpoint: true
+
+runs:
+  # =========================================================================
+  # Wave 1 (longest jobs first for optimal 8-worker bin packing):
+  # Canonical 1-layer 4-head ReLU Transformer on mod_add_97 (30/70 split)
+  # =========================================================================
+  - run_id: pilot__mod97_tf_fp64_wd1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 10000
+    log_every: 250
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  - run_id: pilot__mod97_tf_dyadic_k5_wd1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 1.0
+    steps: 10000
+    log_every: 250
+    llc_also_master: true
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  - run_id: pilot__mod97_tf_dyadic_k5_I2_wd1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 5
+    clamp_int_bits: 2
+    weight_decay: 1.0
+    steps: 10000
+    log_every: 250
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  - run_id: pilot__mod97_tf_fmant_e4m3_wd1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: float_mantissa_ste_bounded
+    m: 3
+    exp_bits: 4
+    weight_decay: 1.0
+    steps: 10000
+    log_every: 250
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  - run_id: pilot__mod97_tf_fmant_m5_wd1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: float_mantissa_ste
+    m: 5
+    weight_decay: 1.0
+    steps: 10000
+    log_every: 250
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  - run_id: pilot__mod97_tf_dyadic_k4_wd1
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 4
+    weight_decay: 1.0
+    steps: 10000
+    log_every: 250
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  - run_id: pilot__mod97_tf_dyadic_k5_wd0
+    task: mod_add_97
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 0.0
+    steps: 10000
+    log_every: 250
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  - run_id: pilot__mod97_tf_stdce_fp64_wd1
+    task: mod_add_97
+    arch: transformer
+    loss: standard_ce
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 10000
+    log_every: 250
+    llc_lr: 1.5e-5
+    llc_localization: 1000.0
+    llc_num_burnin: 150
+    llc_num_draws: 250
+
+  # =========================================================================
+  # Wave 2: 2-layer bias-free ReLU MLP across mod_add_97, mod_add_77, s5_comp
+  # Full 35k steps on mod_add_97/77 (complete 0% -> 100% grokking) + H2/H3/Controls
+  # =========================================================================
+  - run_id: pilot__s5_mlp_fp64_wd1
+    task: s5_comp
+    arch: mlp
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 25000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__s5_mlp_dyadic_k5_wd1
+    task: s5_comp
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 1.0
+    steps: 25000
+    log_every: 250
+    llc_also_master: true
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_fp64_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_dyadic_k5_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 1.0
+    steps: 35000
+    log_every: 250
+    llc_also_master: true
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_dyadic_k4_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 4
+    weight_decay: 1.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_fmant_e4m3_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: float_mantissa_ste_bounded
+    m: 3
+    exp_bits: 4
+    weight_decay: 1.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_fmant_m5_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: float_mantissa_ste
+    m: 5
+    weight_decay: 1.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_dyadic_k5_wd0_lr3e4
+    task: mod_add_97
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 5
+    lr: 3.0e-4
+    weight_decay: 0.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_dyadic_k5_wd0_sgd
+    task: mod_add_97
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 5
+    optimizer: sgd
+    lr: 1.0e-1
+    momentum: 0.9
+    weight_decay: 0.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod97_mlp_shuffled_fp64_wd1
+    task: mod_add_97
+    arch: mlp
+    shuffled_labels: true
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 15000
+    log_every: 250
+    eval_llc: false
+
+  - run_id: pilot__mod97_mlp_stdce_fp64_wd0
+    task: mod_add_97
+    arch: mlp
+    loss: standard_ce
+    quant_mode: fp64
+    weight_decay: 0.0
+    steps: 20000
+    log_every: 250
+    eval_llc: false
+
+  - run_id: pilot__mod77_mlp_fp64_wd1
+    task: mod_add_77
+    arch: mlp
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350
+
+  - run_id: pilot__mod77_mlp_dyadic_k5_wd1
+    task: mod_add_77
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 1.0
+    steps: 35000
+    log_every: 250
+    llc_lr: 5.0e-4
+    llc_localization: 30.0
+    llc_num_burnin: 250
+    llc_num_draws: 350

@@ -1,0 +1,63 @@
+# Gate 2 Fast Local Smoke & SGLD Calibration Suite (~90s on M4 Max CPU with --workers 6)
+prefix: smoke_g2
+
+defaults:
+  output_dir: runs
+  loss: barron_ce
+  optimizer: adamw
+  lr: 1.0e-3
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  log_every: 250
+  seed: 0
+  eval_llc: false
+  save_checkpoint: true
+
+runs:
+  # 1. Canonical Transformer on mod_add_31: fp64 vs dyadic_ste k=5
+  - run_id: smoke_g2__mod31_tf_fp64_wd1
+    task: mod_add_31
+    arch: transformer
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 10000
+
+  - run_id: smoke_g2__mod31_tf_dyadic_k5_wd1
+    task: mod_add_31
+    arch: transformer
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 1.0
+    steps: 10000
+
+  # 2. MLP on mod_add_97: fp64 vs dyadic k=5 vs H3b float_mantissa m=5 vs wd=0
+  - run_id: smoke_g2__mod97_mlp_fp64_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: fp64
+    weight_decay: 1.0
+    steps: 15000
+
+  - run_id: smoke_g2__mod97_mlp_dyadic_k5_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 1.0
+    steps: 15000
+
+  - run_id: smoke_g2__mod97_mlp_fmant_m5_wd1
+    task: mod_add_97
+    arch: mlp
+    quant_mode: float_mantissa_ste
+    m: 5
+    weight_decay: 1.0
+    steps: 15000
+
+  - run_id: smoke_g2__mod97_mlp_dyadic_k5_wd0
+    task: mod_add_97
+    arch: mlp
+    quant_mode: dyadic_ste
+    k: 5
+    weight_decay: 0.0
+    steps: 15000
