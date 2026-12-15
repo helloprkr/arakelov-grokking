@@ -1,0 +1,96 @@
+# Phase 3C Tier 1: Zero-Weight-Decay (wd=0) Mechanistic Dissection (33 Transformer Runs)
+#
+# Gate 0 Forensics confirmed 30/30 existing Phase 3B wd=0 Transformer runs ALREADY trained
+# verbatim with `barron_ce` in `float64` (lr=1e-3, betas=[0.9, 0.98], adam_eps=1e-8), so
+# existing Phase 3B wd=0 runs (`fp64 eps=1e-8`, `dyadic_ste k=1,2,3`, `matched_noise k=2,3`)
+# are reused directly without duplicate Barron parity runs.
+#
+# 11 conditions x 3 seeds [0, 1, 2] = 33 runs:
+#   1. fp64_tiny_eps (adam_eps=1e-30):                         3 runs  [B1: Adam-eps freezing kill-shot]
+#   2. gaussian_weight_noise (k=3, k=2):                       6 runs  [Uniform vs Gaussian CGF tails]
+#   3. grad_noise_online_matched (k=3 shadow calib every 50):  3 runs  [Pre-Adam matched grad noise]
+#   4. grad_noise_fixed (sigma_g=1e-3):                        3 runs  [Pre-Adam fixed grad noise]
+#   5. update_noise (sigma_u=1e-3):                            3 runs  [Post-Adam persistent update noise]
+#   6. sam (rho in [0.05, 0.2, 0.5, 1.0], sam_eps=1e-30):     12 runs  [Multi-rho SAM vs RWP]
+#   7. frozen_weight_noise (k=3 static step-0 offset):         3 runs  [Static offset vs resampling]
+
+defaults:
+  output_dir: runs
+  task: mod_add_97
+  arch: transformer
+  d_model: 128
+  n_heads: 4
+  d_mlp: 512
+  loss: barron_ce
+  dtype: float64
+  allow_fp32_control: false
+  optimizer: adamw
+  lr: 1.0e-3
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  steps: 50000
+  log_every: 250
+  split_seed: 0
+  shuffled_labels: false
+  eval_llc: false
+  p3c_diagnostics: true
+  eval_curvature: true
+  curvature_lanczos_steps: 30
+  curvature_hutchinson_probes: 10
+  noise_eval_draws: 5
+  perturbed_eval_every: 2500
+  save_checkpoint: true
+
+grids:
+  # Ordered slowest-first (SAM 2x fwd/bwd -> weight noise -> grad/update/fp64) for optimal 3-worker packing
+  - prefix: p3c_wd0_tf
+    fixed:
+      quant_mode: sam
+      sam_eps: 1.0e-30
+    axes:
+      sam_rho: [0.05, 0.2, 0.5, 1.0]
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_tf
+    fixed:
+      quant_mode: grad_noise_online_matched
+      k: 3
+      calib_every: 50
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_tf
+    fixed:
+      quant_mode: gaussian_weight_noise
+    axes:
+      k: [3, 2]
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_tf
+    fixed:
+      quant_mode: frozen_weight_noise
+      k: 3
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_tf
+    fixed:
+      quant_mode: fp64_tiny_eps
+      eps: 1.0e-30
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_tf
+    fixed:
+      quant_mode: grad_noise_fixed
+      sigma_g: 1.0e-3
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_tf
+    fixed:
+      quant_mode: update_noise
+      sigma_u: 1.0e-3
+    axes:
+      seed: [0, 1, 2]

@@ -100,6 +100,32 @@ def barron_log_softmax(logits: torch.Tensor) -> torch.Tensor:
     return -neg_log_p
 
 
+def barron_margins(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    allow_fp32: bool = False,
+) -> torch.Tensor:
+    """Exact per-example Barron margin m_i = z_{i, t_i} - logsumexp_{j != t_i}(z_{i, j}).
+
+    Satisfies barron_cross_entropy(z, t, reduction="none") == log(1 + exp(-m)) identically
+    without overflow or underflow at extreme logits.
+    """
+    _require_float64(logits, "logits", allow_fp32=allow_fp32)
+    if targets.dtype not in (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8):
+        raise TypeError(f"targets must be an integer tensor (got {targets.dtype}).")
+    targets_long = targets.to(torch.long)
+
+    z_t = logits.gather(-1, targets_long.unsqueeze(-1))
+    is_t = F.one_hot(targets_long, num_classes=logits.shape[-1]).to(torch.bool)
+    neg_inf = torch.tensor(float("-inf"), dtype=logits.dtype, device=logits.device)
+    diff_others = torch.where(is_t, neg_inf, logits - z_t)
+    m_off = diff_others.max(dim=-1, keepdim=True).values
+    safe_m_off = torch.where(torch.isneginf(m_off), torch.zeros_like(m_off), m_off)
+    exp_shifted = torch.where(is_t, torch.zeros_like(logits), torch.exp(diff_others - safe_m_off))
+    lse_shifted = m_off.squeeze(-1) + torch.log(exp_shifted.sum(dim=-1))
+    return -lse_shifted
+
+
 def standard_cross_entropy(
     logits: torch.Tensor,
     targets: torch.Tensor,

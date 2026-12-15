@@ -1,0 +1,73 @@
+# Phase 3C Tier 2: 2-Layer MLP Zero-Weight-Decay (wd=0) Generality Check (12 Runs)
+#
+# Matches Phase 3B R5 2L MLP architecture & optimizer (d_hidden=256, bias-free ReLU,
+# mod_add_97 30/70 split, float64, barron_ce, AdamW lr=1e-3, betas=[0.9, 0.98], eps=1e-8)
+# with wd=0.0 for 50,000 steps.
+#
+# Stage 0 Gate 0 Scale Calibration selected `k_mlp = 2` (sigma_2 = 0.07217):
+#   - MLP weight_rms grows from 0.0687 (init) to 0.4172 (wd=0 mem), 3.6x larger than
+#     Transformer mem RMS (0.1165).
+#   - Thus k_mlp=2 gives sigma/weight_rms = 0.173 at wd=0 mem (closest viable match to
+#     Transformer k=3's 0.310; k=1 fails to memorize under dyadic_ste, while k=3 is 3.6x
+#     weaker at 0.086) and memorizes cleanly under both matched_noise (t_mem=500) and
+#     dyadic_ste (t_mem=750).
+#
+# 4 conditions x 3 seeds [0, 1, 2] = 12 runs:
+#   - fp64 (adam_eps=1e-8):           3 runs
+#   - dyadic_ste (k=2):               3 runs
+#   - matched_noise (k=2):            3 runs
+#   - gaussian_weight_noise (k=2):    3 runs
+
+defaults:
+  output_dir: runs
+  task: mod_add_97
+  arch: mlp
+  d_hidden: 256
+  loss: barron_ce
+  dtype: float64
+  allow_fp32_control: false
+  optimizer: adamw
+  lr: 1.0e-3
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  steps: 50000
+  log_every: 250
+  split_seed: 0
+  shuffled_labels: false
+  eval_llc: false
+  p3c_diagnostics: true
+  eval_curvature: true
+  curvature_lanczos_steps: 30
+  curvature_hutchinson_probes: 10
+  noise_eval_draws: 5
+  perturbed_eval_every: 2500
+  save_checkpoint: true
+
+grids:
+  - prefix: p3c_wd0_mlp
+    fixed:
+      quant_mode: fp64
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_mlp
+    fixed:
+      quant_mode: dyadic_ste
+      k: 2
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_mlp
+    fixed:
+      quant_mode: matched_noise
+      k: 2
+    axes:
+      seed: [0, 1, 2]
+
+  - prefix: p3c_wd0_mlp
+    fixed:
+      quant_mode: gaussian_weight_noise
+      k: 2
+    axes:
+      seed: [0, 1, 2]

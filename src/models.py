@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.quant import QuantConfig, quantize_weight
+from src.quant import QuantConfig, quantize_weight, sample_uniform_weight_noise
 
 
 def _compute_fourier_concentration(matrix_n_by_d: torch.Tensor) -> dict[str, float]:
@@ -71,32 +71,83 @@ class BaseGrokModel(nn.Module):
         self.quant_cfg = quant_cfg if quant_cfg is not None else QuantConfig(mode="fp64")
         self._quant_seed: int = 0
         self._quant_step: int = 0
+        self._force_noise_eval: bool = False
+        self._eval_noise_draw: int = 0
+        self._frozen_noise_cache: dict[tuple[int, tuple[int, ...], str, int, int], torch.Tensor] = {}
 
     def set_quant_seed(self, seed: int) -> None:
+        if int(seed) != self._quant_seed:
+            self._frozen_noise_cache.clear()
         self._quant_seed = int(seed)
 
     def set_quant_step(self, step: int) -> None:
         self._quant_step = int(step)
 
+    def get_frozen_noise(self, p: torch.Tensor, param_idx: int) -> torch.Tensor:
+        """Return static step-0 U(-2^{-(k+1)}, +2^{-(k+1)}) offset tensor for frozen_weight_noise."""
+        assert self.quant_cfg.k is not None
+        key = (param_idx, tuple(p.shape), str(p.device), self._quant_seed, int(self.quant_cfg.k))
+        cached = self._frozen_noise_cache.get(key)
+        if cached is None:
+            fixed_seed = (self._quant_seed * 1_000_003 + param_idx * 17) & 0x7FFFFFFFFFFFFFFF
+            cached = sample_uniform_weight_noise(p.shape, p.device, k=self.quant_cfg.k, seed=fixed_seed)
+            self._frozen_noise_cache[key] = cached
+        return cached
+
     def _q(self, p: torch.Tensor, apply_quant: bool, param_idx: int = 0) -> torch.Tensor:
         if not apply_quant:
             return p
-        if self.quant_cfg.mode == "matched_noise":
-            if not self.training:
+        mode = self.quant_cfg.mode
+        if mode in ("matched_noise", "gaussian_weight_noise"):
+            if not self.training and not self._force_noise_eval:
                 return p
-            step_seed = (
-                self._quant_seed * 1_000_003 + self._quant_step * 1009 + param_idx * 17
-            ) & 0x7FFFFFFFFFFFFFFF
+            if self._force_noise_eval:
+                step_seed = (
+                    self._quant_seed * 1_000_003
+                    + self._quant_step * 1009
+                    + self._eval_noise_draw * 100_003
+                    + param_idx * 17
+                    + 777
+                ) & 0x7FFFFFFFFFFFFFFF
+            else:
+                step_seed = (
+                    self._quant_seed * 1_000_003 + self._quant_step * 1009 + param_idx * 17
+                ) & 0x7FFFFFFFFFFFFFFF
             return quantize_weight(p, self.quant_cfg, seed=step_seed)
+        if mode == "frozen_weight_noise":
+            if not self.training and not self._force_noise_eval:
+                return p
+            return p + self.get_frozen_noise(p, param_idx)
         return quantize_weight(p, self.quant_cfg)
+
+    def forward_perturbed_eval(self, tokens: torch.Tensor, draw_idx: int = 0) -> torch.Tensor:
+        """Evaluate forward pass with weight noise / frozen offset explicitly active."""
+        prev_force = self._force_noise_eval
+        prev_draw = self._eval_noise_draw
+        self._force_noise_eval = True
+        self._eval_noise_draw = int(draw_idx)
+        try:
+            return self.forward(tokens, apply_quant=True)
+        finally:
+            self._force_noise_eval = prev_force
+            self._eval_noise_draw = prev_draw
 
     def named_master_weights(self) -> Dict[str, torch.Tensor]:
         return {name: p.detach() for name, p in self.named_parameters()}
 
+    def named_frozen_offset_weights(self) -> Dict[str, torch.Tensor]:
+        """Return {name: W + xi_fixed} for frozen_weight_noise."""
+        if self.quant_cfg.mode != "frozen_weight_noise":
+            return self.named_quantized_weights()
+        with torch.no_grad():
+            return {
+                name: (p.detach() + self.get_frozen_noise(p, idx)).detach()
+                for idx, (name, p) in enumerate(self.named_parameters())
+            }
+
     def named_quantized_weights(self) -> Dict[str, torch.Tensor]:
-        if self.quant_cfg.mode == "matched_noise":
-            # matched_noise adds zero-mean forward perturbation during training only;
-            # weights themselves undergo no lattice rounding or dead-zone zeroing.
+        if self.quant_cfg.mode in ("matched_noise", "gaussian_weight_noise", "frozen_weight_noise"):
+            # Forward weight-perturbation modes keep continuous master weights without lattice rounding.
             return self.named_master_weights()
         with torch.no_grad():
             return {

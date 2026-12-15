@@ -52,6 +52,10 @@ def _make_run_id(params: dict[str, Any], prefix: str = "") -> str:
         ("k", "k"),
         ("m", "m"),
         ("clamp_int_bits", "I"),
+        ("sam_rho", "rho"),
+        ("sigma_g", "sg"),
+        ("sigma_u", "su"),
+        ("eps", "eps"),
         ("optimizer", ""),
         ("lr", "lr"),
         ("weight_decay", "wd"),
@@ -70,6 +74,8 @@ def _make_run_id(params: dict[str, Any], prefix: str = "") -> str:
         if key == "dtype" and params[key] == "float64":
             continue
         if key == "optimizer" and params[key] == "adamw":
+            continue
+        if key == "eps" and math.isclose(float(params[key]), 1e-8, rel_tol=1e-12):
             continue
         val_s = _canonical_val(params[key])
         parts.append(f"{tag}{val_s}" if tag else val_s)

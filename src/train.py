@@ -28,11 +28,12 @@ import numpy as np
 import torch
 import yaml
 
+from src.curvature import CurvatureConfig, estimate_hessian_curvature
 from src.height import network_height_stats
 from src.llc import SGLDConfig, estimate_grok_model_llc
-from src.losses import barron_cross_entropy, standard_cross_entropy
+from src.losses import barron_cross_entropy, barron_margins, standard_cross_entropy
 from src.models import build_model
-from src.quant import QuantConfig, matched_h3a_mantissa_bits
+from src.quant import QuantConfig, matched_h3a_mantissa_bits, sample_uniform_weight_noise
 from src.tasks import build_task
 
 
@@ -52,11 +53,17 @@ class RunConfig:
     loss: str = "barron_ce"  # "barron_ce" | "standard_ce"
     dtype: str = "float64"  # "float64" | "float32" (ONLY with allow_fp32_control=True)
     allow_fp32_control: bool = False
-    quant_mode: str = "fp64"  # "fp64" | "dyadic_ste" | "float_mantissa_ste" | "float_mantissa_ste_bounded" | "hard_threshold_ste" | "matched_noise"
+    quant_mode: str = "fp64"
     k: Optional[int] = None
     m: Optional[int] = None
     clamp_int_bits: Optional[int] = None
     exp_bits: int = 4
+    # Phase 3C dissection hyperparameters (inactive for Phase 3B modes)
+    sigma_g: Optional[float] = None
+    sigma_u: Optional[float] = None
+    calib_every: int = 50
+    sam_rho: Optional[float] = None
+    sam_eps: float = 1e-30
     optimizer: str = "adamw"  # "adamw" | "sgd"
     lr: float = 1e-3
     weight_decay: float = 1.0
@@ -68,6 +75,13 @@ class RunConfig:
     seed: int = 0
     device: str = "cpu"
     num_threads: Optional[int] = None
+    # Phase 3C fast deterministic diagnostics & curvature probes (opt-in; preserves bit-exact P3B parity when False)
+    p3c_diagnostics: bool = False
+    eval_curvature: bool = False
+    curvature_lanczos_steps: int = 30
+    curvature_hutchinson_probes: int = 10
+    noise_eval_draws: int = 5
+    perturbed_eval_every: int = 2500
     # LLC estimation controls
     eval_llc: bool = False
     llc_steps: list[int] = field(default_factory=list)
@@ -85,12 +99,13 @@ class RunConfig:
 
 
 def get_git_info() -> dict[str, Any]:
+    repo_root = Path(__file__).resolve().parent.parent
     try:
         sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True
+            ["git", "rev-parse", "HEAD"], cwd=repo_root, stderr=subprocess.DEVNULL, text=True
         ).strip()
         status = subprocess.check_output(
-            ["git", "status", "--porcelain"], stderr=subprocess.DEVNULL, text=True
+            ["git", "status", "--porcelain"], cwd=repo_root, stderr=subprocess.DEVNULL, text=True
         ).strip()
         return {"git_commit": sha, "git_dirty": bool(status)}
     except Exception:
@@ -157,16 +172,40 @@ def resolve_quant_config(cfg: RunConfig) -> QuantConfig:
         if cfg.k is None:
             raise ValueError("quant_mode='matched_noise' requires k.")
         return QuantConfig(mode="matched_noise", k=cfg.k)
+    if cfg.quant_mode == "gaussian_weight_noise":
+        if cfg.k is None:
+            raise ValueError("quant_mode='gaussian_weight_noise' requires k.")
+        return QuantConfig(mode="gaussian_weight_noise", k=cfg.k)
+    if cfg.quant_mode == "frozen_weight_noise":
+        if cfg.k is None:
+            raise ValueError("quant_mode='frozen_weight_noise' requires k.")
+        return QuantConfig(mode="frozen_weight_noise", k=cfg.k)
+    if cfg.quant_mode in (
+        "fp64_tiny_eps",
+        "grad_noise_online_matched",
+        "grad_noise_fixed",
+        "update_noise",
+        "sam",
+    ):
+        if cfg.dtype != "float64":
+            raise ValueError(f"quant_mode={cfg.quant_mode!r} strictly requires dtype='float64'.")
+        return QuantConfig(mode="fp64", allow_fp32=False)
     raise ValueError(f"Unsupported quant_mode: {cfg.quant_mode!r}")
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, sort_keys=True)
+        json.dump(payload, f, indent=2, sort_keys=True, allow_nan=False)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+def _make_local_generator(device: torch.device, seed: int) -> torch.Generator:
+    gen = torch.Generator(device=device)
+    gen.manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
+    return gen
 
 
 def run_training(cfg: RunConfig) -> dict[str, Any]:
@@ -191,6 +230,34 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         compute_dtype = torch.float32
     else:
         raise ValueError(f"Unsupported dtype {cfg.dtype!r}; expected 'float64' or 'float32'.")
+
+    # Mode-specific validation & canonical parameter resolution for Phase 3C modes
+    mode = cfg.quant_mode
+    if mode == "fp64_tiny_eps":
+        if math.isclose(float(cfg.eps), 1e-8, rel_tol=1e-12):
+            cfg.eps = 1e-30
+        if float(cfg.eps) > 1e-20:
+            raise ValueError(f"quant_mode='fp64_tiny_eps' requires eps <= 1e-20 (got {cfg.eps}).")
+    elif mode == "grad_noise_online_matched":
+        if cfg.k is None:
+            raise ValueError("quant_mode='grad_noise_online_matched' requires integer k (e.g., k=3).")
+        if int(cfg.calib_every) < 1:
+            raise ValueError(f"calib_every must be >= 1 (got {cfg.calib_every}).")
+    elif mode == "grad_noise_fixed":
+        if cfg.sigma_g is None:
+            cfg.sigma_g = 1e-3
+        if float(cfg.sigma_g) <= 0.0:
+            raise ValueError(f"sigma_g must be > 0 (got {cfg.sigma_g}).")
+    elif mode == "update_noise":
+        if cfg.sigma_u is None:
+            cfg.sigma_u = 1e-3
+        if float(cfg.sigma_u) <= 0.0:
+            raise ValueError(f"sigma_u must be > 0 (got {cfg.sigma_u}).")
+    elif mode == "sam":
+        if cfg.sam_rho is None or float(cfg.sam_rho) <= 0.0:
+            raise ValueError(f"quant_mode='sam' requires sam_rho > 0 (got {cfg.sam_rho}).")
+        if float(cfg.sam_eps) <= 0.0:
+            raise ValueError(f"sam_eps must be > 0 (got {cfg.sam_eps}).")
 
     if cfg.num_threads is not None:
         torch.set_num_threads(int(cfg.num_threads))
@@ -277,16 +344,30 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         llc_path.unlink()
     explicit_llc_steps = set(int(s) for s in cfg.llc_steps)
 
+    named_params = list(model.named_parameters())
+    param_names = [n for n, _ in named_params]
+    params = [p for _, p in named_params]
+    total_params = sum(p.numel() for p in params)
+
     t_mem: Optional[int] = None
     t_val25: Optional[int] = None
     t_val75: Optional[int] = None
     t_grok: Optional[int] = None
+    t_mem_perturbed: Optional[int] = None
+    t_grok_perturbed: Optional[int] = None
+    best_val_acc_perturbed: Optional[float] = None
     height_at_mem: Optional[dict[str, Any]] = None
     height_at_grok: Optional[dict[str, Any]] = None
     best_val_acc = 0.0
     max_val_loss_after_mem = 0.0
     llc_records: list[dict[str, Any]] = []
+    curvature_records: list[dict[str, Any]] = []
     t0 = time.perf_counter()
+
+    # Online-matched gradient noise state
+    sigma_g_per_tensor: list[float] = [0.0 for _ in params]
+    sigma_g_global: float = 0.0
+    last_shadow_loss: Optional[float] = None
 
     def _run_llc(
         step: int,
@@ -317,7 +398,12 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
             "H_layer": float(h_layer),
             "quantized": rec_q,
         }
-        if cfg.llc_also_master and quant_cfg.mode not in ("fp64", "matched_noise"):
+        if cfg.llc_also_master and quant_cfg.mode not in (
+            "fp64",
+            "matched_noise",
+            "gaussian_weight_noise",
+            "frozen_weight_noise",
+        ):
             rec_m = estimate_grok_model_llc(
                 model, train_x, train_y, llc_loss_fn, sgld_cfg, center="master"
             )
@@ -348,12 +434,83 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
             entry["gamma_sweep"] = gamma_sweep
         llc_records.append(entry)
         with llc_path.open("a", encoding="utf-8") as lf:
-            lf.write(json.dumps(entry, sort_keys=True) + "\n")
+            lf.write(json.dumps(entry, sort_keys=True, allow_nan=False) + "\n")
             lf.flush()
         return entry
 
-    def _evaluate(step: int, grad_norm: float) -> dict[str, Any]:
+    def _compute_clean_grad_norm() -> float:
+        """Compute clean full-batch gradient norm without modifying optimizer state."""
+        model.eval()
+        optimizer.zero_grad(set_to_none=True)
+        logits_c = model(train_x, apply_quant=False)
+        loss_c = train_loss_fn(logits_c, train_y)
+        if not torch.isfinite(loss_c):
+            raise FloatingPointError(f"Non-finite clean loss in diagnostic grad norm: {loss_c.item()}")
+        grads_c = torch.autograd.grad(loss_c, params, create_graph=False, allow_unused=False)
+        if not torch.stack([torch.isfinite(g).all() for g in grads_c]).all():
+            raise FloatingPointError("Non-finite clean gradient in diagnostic grad norm.")
+        sq = sum(float(g.detach().square().sum().item()) for g in grads_c)
+        return math.sqrt(sq)
+
+    def _evaluate_sam_perturbed() -> tuple[float, float, float]:
+        """Evaluate (train_loss_pert, val_loss_pert, val_acc_pert) at W + eps*(W) cleanly."""
+        assert cfg.sam_rho is not None
+        model.eval()
+        logits_c = model(train_x, apply_quant=False)
+        loss_c = train_loss_fn(logits_c, train_y)
+        grads_c = torch.autograd.grad(loss_c, params, create_graph=False, allow_unused=False)
+        g_norm = math.sqrt(sum(float(g.detach().square().sum().item()) for g in grads_c))
+        scale = float(cfg.sam_rho) / (g_norm + float(cfg.sam_eps))
+        with torch.no_grad():
+            orig = [p.detach().clone() for p in params]
+            for p, g in zip(params, grads_c):
+                p.add_(g.detach(), alpha=scale)
+            try:
+                tr_p_logits = model(train_x, apply_quant=False)
+                va_p_logits = model(val_x, apply_quant=False)
+                tr_p_loss = float(train_loss_fn(tr_p_logits, train_y).item())
+                va_p_loss = float(train_loss_fn(va_p_logits, val_y).item())
+                va_p_acc = float((va_p_logits.argmax(dim=-1) == val_y).to(torch.float64).mean().item())
+            finally:
+                for p, w0 in zip(params, orig):
+                    p.copy_(w0)
+        return tr_p_loss, va_p_loss, va_p_acc
+
+    def _run_curvature(step: int, tag: str, train_acc: float, val_acc: float) -> dict[str, Any]:
+        curv_cfg = CurvatureConfig(
+            lanczos_steps=int(cfg.curvature_lanczos_steps),
+            hutchinson_probes=int(cfg.curvature_hutchinson_probes),
+            seed=int(cfg.seed) * 100_003 + int(step) * 31 + 17,
+        )
+        if mode == "frozen_weight_noise":
+            eval_weights = model.named_frozen_offset_weights()
+        else:
+            eval_weights = model.named_quantized_weights()
+        stats = estimate_hessian_curvature(
+            model=model,
+            train_x=train_x,
+            train_y=train_y,
+            loss_fn=llc_loss_fn,
+            cfg=curv_cfg,
+            weights=eval_weights,
+        )
+        entry = {
+            "step": int(step),
+            "tag": tag,
+            "train_acc": float(train_acc),
+            "val_acc": float(val_acc),
+            **stats,
+        }
+        curvature_records.append(entry)
+        return entry
+
+    def _evaluate(
+        step: int,
+        grad_norm: float,
+        step_diag: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
         nonlocal t_mem, t_val25, t_val75, t_grok, height_at_mem, height_at_grok
+        nonlocal t_mem_perturbed, t_grok_perturbed, best_val_acc_perturbed
         nonlocal best_val_acc, max_val_loss_after_mem
         model.eval()
         with torch.no_grad():
@@ -409,6 +566,177 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         if task.is_abelian_cyclic:
             row.update(model.compute_fourier_metrics(task.group_order))
 
+        just_memorized_perturbed = False
+        if cfg.p3c_diagnostics:
+            sdiag = step_diag or {}
+            with torch.no_grad():
+                tr_margins = barron_margins(tr_logits, train_y, allow_fp32=allow_fp32_loss)
+                va_margins = barron_margins(va_logits, val_y, allow_fp32=allow_fp32_loss)
+                min_margin = float(tr_margins.min().item())
+                mean_margin = float(tr_margins.mean().item())
+                val_min_margin = float(va_margins.min().item())
+                val_mean_margin = float(va_margins.mean().item())
+
+            layer_norms = {
+                name: float(torch.linalg.vector_norm(w.detach().to(torch.float64)).item())
+                for name, w in q_weights.items()
+            }
+            total_frob = math.exp(float(h_stats["global_log_norm_inf"]))
+
+            # Clean vs perturbed gradients
+            if step == 0:
+                grad_norm_clean = _compute_clean_grad_norm()
+                grad_norm_perturbed = grad_norm_clean
+            elif "grad_norm_clean" in sdiag:
+                grad_norm_clean = float(sdiag["grad_norm_clean"])
+                grad_norm_perturbed = float(sdiag.get("grad_norm_perturbed", grad_norm_clean))
+            elif mode in ("matched_noise", "gaussian_weight_noise", "frozen_weight_noise"):
+                grad_norm_clean = _compute_clean_grad_norm()
+                grad_norm_perturbed = float(sdiag.get("grad_norm_perturbed", grad_norm))
+            else:
+                grad_norm_clean = float(grad_norm)
+                grad_norm_perturbed = float(sdiag.get("grad_norm_perturbed", grad_norm))
+
+            # Clean & perturbed losses / val accuracy
+            train_loss_perturbed: float = float(sdiag.get("train_loss_perturbed", tr_loss))
+            val_acc_perturbed: Optional[float] = None
+            val_loss_perturbed: Optional[float] = None
+
+            is_milestone = (
+                (step == 0)
+                or just_memorized
+                or just_val25
+                or just_val75
+                or just_grokked
+                or (step == cfg.steps)
+            )
+            do_expensive_pert_eval = is_milestone or (
+                cfg.perturbed_eval_every > 0 and step % int(cfg.perturbed_eval_every) == 0
+            )
+
+            if mode == "frozen_weight_noise":
+                # Evaluate both bare W (logged in *_clean) and static offset W + xi_fixed (*_perturbed)
+                with torch.no_grad():
+                    tr_p_logits = model.forward_perturbed_eval(train_x, draw_idx=0)
+                    va_p_logits = model.forward_perturbed_eval(val_x, draw_idx=0)
+                    train_loss_perturbed = float(train_loss_fn(tr_p_logits, train_y).item())
+                    val_loss_perturbed = float(train_loss_fn(va_p_logits, val_y).item())
+                    tr_p_acc = float((tr_p_logits.argmax(dim=-1) == train_y).to(torch.float64).mean().item())
+                    val_acc_perturbed = float(
+                        (va_p_logits.argmax(dim=-1) == val_y).to(torch.float64).mean().item()
+                    )
+                    tr_p_margins = barron_margins(tr_p_logits, train_y, allow_fp32=allow_fp32_loss)
+                    row["train_acc_perturbed"] = tr_p_acc
+                    row["max_abs_logit_perturbed"] = float(tr_p_logits.abs().max().item())
+                    row["min_margin_perturbed"] = float(tr_p_margins.min().item())
+                    row["mean_margin_perturbed"] = float(tr_p_margins.mean().item())
+                if t_mem_perturbed is None and tr_p_acc >= 0.99:
+                    t_mem_perturbed = step
+                    just_memorized_perturbed = True
+                if t_grok_perturbed is None and val_acc_perturbed >= 0.95:
+                    t_grok_perturbed = step
+                if best_val_acc_perturbed is None or val_acc_perturbed > best_val_acc_perturbed:
+                    best_val_acc_perturbed = val_acc_perturbed
+            elif mode in ("matched_noise", "gaussian_weight_noise"):
+                if do_expensive_pert_eval:
+                    model.set_quant_step(step)
+                    n_draws = max(1, int(cfg.noise_eval_draws))
+                    va_accs: list[float] = []
+                    va_losses: list[float] = []
+                    tr_losses: list[float] = []
+                    with torch.no_grad():
+                        for d_idx in range(n_draws):
+                            va_p = model.forward_perturbed_eval(val_x, draw_idx=d_idx)
+                            va_losses.append(float(train_loss_fn(va_p, val_y).item()))
+                            va_accs.append(
+                                float((va_p.argmax(dim=-1) == val_y).to(torch.float64).mean().item())
+                            )
+                            if step == 0:
+                                tr_p = model.forward_perturbed_eval(train_x, draw_idx=d_idx)
+                                tr_losses.append(float(train_loss_fn(tr_p, train_y).item()))
+                    val_acc_perturbed = float(np.mean(va_accs))
+                    val_loss_perturbed = float(np.mean(va_losses))
+                    if step == 0 and tr_losses:
+                        train_loss_perturbed = float(np.mean(tr_losses))
+            elif mode == "sam":
+                if do_expensive_pert_eval:
+                    sam_tr_l, sam_va_l, sam_va_a = _evaluate_sam_perturbed()
+                    val_acc_perturbed = sam_va_a
+                    val_loss_perturbed = sam_va_l
+                    if step == 0:
+                        train_loss_perturbed = sam_tr_l
+            elif mode == "dyadic_ste":
+                val_acc_perturbed = va_acc
+                val_loss_perturbed = va_loss
+                if do_expensive_pert_eval:
+                    with torch.no_grad():
+                        va_m = model(val_x, apply_quant=False)
+                        row["val_acc_master"] = float(
+                            (va_m.argmax(dim=-1) == val_y).to(torch.float64).mean().item()
+                        )
+            else:
+                val_acc_perturbed = va_acc
+                val_loss_perturbed = va_loss
+                if mode == "grad_noise_online_matched" and last_shadow_loss is not None:
+                    train_loss_perturbed = float(last_shadow_loss)
+
+            row.update(
+                {
+                    "train_loss_clean": tr_loss,
+                    "train_loss_perturbed": float(train_loss_perturbed),
+                    "train_acc_clean": tr_acc,
+                    "val_loss_clean": va_loss,
+                    "val_acc_clean": va_acc,
+                    "val_acc_perturbed": val_acc_perturbed,
+                    "val_loss_perturbed": val_loss_perturbed,
+                    "max_abs_logit": logit_max_abs,
+                    "min_margin": min_margin,
+                    "mean_margin": mean_margin,
+                    "val_min_margin": val_min_margin,
+                    "val_mean_margin": val_mean_margin,
+                    "grad_norm_clean": float(grad_norm_clean),
+                    "grad_norm_perturbed": float(grad_norm_perturbed),
+                    "adam_update_norm": float(sdiag.get("adam_update_norm", 0.0)),
+                    "total_frobenius_norm": float(total_frob),
+                    "layer_norms": layer_norms,
+                }
+            )
+            if "total_update_norm" in sdiag:
+                row["total_update_norm"] = float(sdiag["total_update_norm"])
+            if mode == "grad_noise_online_matched":
+                row["sigma_g_global"] = float(sigma_g_global)
+                row["sigma_g_per_layer"] = {
+                    n: float(s) for n, s in zip(param_names, sigma_g_per_tensor)
+                }
+
+        if cfg.eval_curvature:
+            c_tags: list[str] = []
+            mem_trigger = just_memorized_perturbed if mode == "frozen_weight_noise" else just_memorized
+            if mem_trigger:
+                c_tags.append("mem")
+            if step == cfg.steps:
+                c_tags.append("final")
+            if c_tags:
+                curv_entry = _run_curvature(
+                    step=step,
+                    tag="+".join(c_tags),
+                    train_acc=row.get("train_acc_perturbed", tr_acc)
+                    if mode == "frozen_weight_noise"
+                    else tr_acc,
+                    val_acc=val_acc_perturbed
+                    if (mode == "frozen_weight_noise" and val_acc_perturbed is not None)
+                    else va_acc,
+                )
+                row["curvature_tag"] = curv_entry["tag"]
+                row["lambda_max"] = curv_entry["lambda_max"]
+                row["lambda_min"] = curv_entry["lambda_min"]
+                row["spectral_norm"] = curv_entry["spectral_norm"]
+                row["lambda_max_over_norm2"] = curv_entry["lambda_max_over_norm2"]
+                row["hessian_trace"] = curv_entry["hessian_trace"]
+                row["hessian_trace_se"] = curv_entry["hessian_trace_se"]
+                row["hessian_trace_over_norm2"] = curv_entry["hessian_trace_over_norm2"]
+                row["lanczos_residual"] = curv_entry["lanczos_residual"]
+
         if cfg.eval_llc:
             tags: list[str] = []
             if step in explicit_llc_steps:
@@ -453,55 +781,253 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
     with metrics_path.open("w", encoding="utf-8") as mf:
         # Step 0 evaluation before any optimizer step
         last_row = _evaluate(0, grad_norm=0.0)
-        mf.write(json.dumps(last_row, sort_keys=True) + "\n")
+        mf.write(json.dumps(last_row, sort_keys=True, allow_nan=False) + "\n")
         mf.flush()
 
-        params = list(model.parameters())
         for step in range(1, cfg.steps + 1):
+            should_log = (
+                (step % cfg.log_every == 0) or (step == cfg.steps) or (step in explicit_llc_steps)
+            )
+            step_diag: dict[str, Any] = {}
+            grad_norm = 0.0
+
             model.train()
             model.set_quant_step(step)
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(train_x, apply_quant=True)
-            loss = train_loss_fn(logits, train_y)
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite training loss at step {step}: {loss.item()}")
-            loss.backward()
 
-            grads = [p.grad for p in params if p.grad is not None]
-            if grads and not torch.stack([torch.isfinite(g).all() for g in grads]).all():
-                raise FloatingPointError(f"Non-finite gradient at step {step}.")
+            if mode == "sam":
+                assert cfg.sam_rho is not None
+                optimizer.zero_grad(set_to_none=True)
+                logits_1 = model(train_x, apply_quant=False)
+                loss_1 = train_loss_fn(logits_1, train_y)
+                if not torch.isfinite(loss_1):
+                    raise FloatingPointError(f"Non-finite SAM step-1 loss at step {step}: {loss_1.item()}")
+                loss_1.backward()
 
-            should_log = (step % cfg.log_every == 0) or (step == cfg.steps) or (step in explicit_llc_steps)
-            if should_log:
-                grad_sq = sum(float(g.detach().square().sum().item()) for g in grads)
-                grad_norm = math.sqrt(grad_sq)
+                g1_list = [p.grad for p in params]
+                if any(g is None or not torch.isfinite(g).all() for g in g1_list):
+                    raise FloatingPointError(f"Non-finite SAM step-1 gradient at step {step}.")
+                g1_norm = math.sqrt(sum(float(g.detach().square().sum().item()) for g in g1_list if g is not None))
+                scale = float(cfg.sam_rho) / (g1_norm + float(cfg.sam_eps))
+
+                with torch.no_grad():
+                    orig_weights = [p.detach().clone() for p in params]
+                    for p, g in zip(params, g1_list):
+                        assert g is not None
+                        p.add_(g.detach(), alpha=scale)
+
+                optimizer.zero_grad(set_to_none=True)
+                logits_2 = model(train_x, apply_quant=False)
+                loss_2 = train_loss_fn(logits_2, train_y)
+                if not torch.isfinite(loss_2):
+                    raise FloatingPointError(f"Non-finite SAM step-2 loss at step {step}: {loss_2.item()}")
+                loss_2.backward()
+
+                g2_list = [p.grad for p in params if p.grad is not None]
+                if not torch.stack([torch.isfinite(g).all() for g in g2_list]).all():
+                    raise FloatingPointError(f"Non-finite SAM step-2 gradient at step {step}.")
+
+                with torch.no_grad():
+                    for p, w0 in zip(params, orig_weights):
+                        p.copy_(w0)
+
+                if should_log:
+                    g2_norm = math.sqrt(sum(float(g.detach().square().sum().item()) for g in g2_list))
+                    grad_norm = g2_norm
+                    if cfg.p3c_diagnostics:
+                        step_diag["grad_norm_clean"] = g1_norm
+                        step_diag["grad_norm_perturbed"] = g2_norm
+                        step_diag["train_loss_perturbed"] = float(loss_2.detach().item())
+                        pre_step_weights = [p.detach().clone() for p in params]
+                optimizer.step()
+                if should_log and cfg.p3c_diagnostics:
+                    step_diag["adam_update_norm"] = math.sqrt(
+                        sum(float((p.detach() - w0).square().sum().item()) for p, w0 in zip(params, pre_step_weights))
+                    )
+
+            elif mode in ("grad_noise_online_matched", "grad_noise_fixed"):
+                optimizer.zero_grad(set_to_none=True)
+                logits = model(train_x, apply_quant=False)
+                loss = train_loss_fn(logits, train_y)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite training loss at step {step}: {loss.item()}")
+                loss.backward()
+
+                clean_grads_live = [p.grad for p in params if p.grad is not None]
+                if not torch.stack([torch.isfinite(g).all() for g in clean_grads_live]).all():
+                    raise FloatingPointError(f"Non-finite clean gradient at step {step}.")
+                if should_log and cfg.p3c_diagnostics:
+                    step_diag["grad_norm_clean"] = math.sqrt(
+                        sum(float(g.detach().square().sum().item()) for g in clean_grads_live)
+                    )
+
+                if mode == "grad_noise_online_matched":
+                    assert cfg.k is not None
+                    if step == 1 or (step % int(cfg.calib_every) == 0):
+                        clean_clones = [p.grad.detach().clone() for p in params if p.grad is not None]
+                        orig_weights = [p.detach().clone() for p in params]
+                        with torch.no_grad():
+                            for idx, p in enumerate(params):
+                                sh_seed = (
+                                    cfg.seed * 1_000_003 + step * 1009 + idx * 17 + 271828
+                                ) & 0x7FFFFFFFFFFFFFFF
+                                xi_w = sample_uniform_weight_noise(p.shape, p.device, k=cfg.k, seed=sh_seed)
+                                p.add_(xi_w)
+                        optimizer.zero_grad(set_to_none=True)
+                        s_logits = model(train_x, apply_quant=False)
+                        s_loss = train_loss_fn(s_logits, train_y)
+                        if not torch.isfinite(s_loss):
+                            raise FloatingPointError(
+                                f"Non-finite shadow loss at step {step}: {s_loss.item()}"
+                            )
+                        s_loss.backward()
+                        last_shadow_loss = float(s_loss.detach().item())
+                        with torch.no_grad():
+                            for p, w0 in zip(params, orig_weights):
+                                p.copy_(w0)
+                            sq_diff_total = 0.0
+                            for idx, (p, g_clean) in enumerate(zip(params, clean_clones)):
+                                assert p.grad is not None
+                                diff = p.grad.detach() - g_clean
+                                if not torch.isfinite(diff).all():
+                                    raise FloatingPointError(
+                                        f"Non-finite shadow gradient diff at step {step}."
+                                    )
+                                sq_sum = float(diff.square().sum().item())
+                                sq_diff_total += sq_sum
+                                sigma_g_per_tensor[idx] = math.sqrt(sq_sum / p.numel())
+                                p.grad.copy_(g_clean)
+                            sigma_g_global = math.sqrt(sq_diff_total / max(total_params, 1))
+
+                    with torch.no_grad():
+                        for idx, p in enumerate(params):
+                            assert p.grad is not None
+                            sig = sigma_g_per_tensor[idx]
+                            if sig > 0.0:
+                                g_seed = (
+                                    cfg.seed * 1_000_003 + step * 1009 + idx * 17 + 314159
+                                ) & 0x7FFFFFFFFFFFFFFF
+                                gen = _make_local_generator(p.device, g_seed)
+                                noise = torch.randn(p.shape, dtype=torch.float64, device=p.device, generator=gen)
+                                p.grad.add_(noise, alpha=sig)
+                else:
+                    assert cfg.sigma_g is not None
+                    sig_fixed = float(cfg.sigma_g)
+                    with torch.no_grad():
+                        for idx, p in enumerate(params):
+                            assert p.grad is not None
+                            g_seed = (
+                                cfg.seed * 1_000_003 + step * 1009 + idx * 17 + 314159
+                            ) & 0x7FFFFFFFFFFFFFFF
+                            gen = _make_local_generator(p.device, g_seed)
+                            noise = torch.randn(p.shape, dtype=torch.float64, device=p.device, generator=gen)
+                            p.grad.add_(noise, alpha=sig_fixed)
+
+                noisy_grads = [p.grad for p in params if p.grad is not None]
+                if not torch.stack([torch.isfinite(g).all() for g in noisy_grads]).all():
+                    raise FloatingPointError(f"Non-finite noisy gradient at step {step}.")
+                if should_log:
+                    grad_norm = math.sqrt(sum(float(g.detach().square().sum().item()) for g in noisy_grads))
+                    if cfg.p3c_diagnostics:
+                        step_diag["grad_norm_perturbed"] = grad_norm
+                        pre_step_weights = [p.detach().clone() for p in params]
+                optimizer.step()
+                if should_log and cfg.p3c_diagnostics:
+                    step_diag["adam_update_norm"] = math.sqrt(
+                        sum(float((p.detach() - w0).square().sum().item()) for p, w0 in zip(params, pre_step_weights))
+                    )
+
+            elif mode == "update_noise":
+                assert cfg.sigma_u is not None
+                sig_u = float(cfg.sigma_u)
+                optimizer.zero_grad(set_to_none=True)
+                logits = model(train_x, apply_quant=False)
+                loss = train_loss_fn(logits, train_y)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite training loss at step {step}: {loss.item()}")
+                loss.backward()
+
+                grads = [p.grad for p in params if p.grad is not None]
+                if grads and not torch.stack([torch.isfinite(g).all() for g in grads]).all():
+                    raise FloatingPointError(f"Non-finite gradient at step {step}.")
+                if should_log:
+                    grad_norm = math.sqrt(sum(float(g.detach().square().sum().item()) for g in grads))
+                    if cfg.p3c_diagnostics:
+                        step_diag["grad_norm_clean"] = grad_norm
+                        step_diag["grad_norm_perturbed"] = grad_norm
+                        pre_step_weights = [p.detach().clone() for p in params]
+
+                optimizer.step()
+                if should_log and cfg.p3c_diagnostics:
+                    step_diag["adam_update_norm"] = math.sqrt(
+                        sum(float((p.detach() - w0).square().sum().item()) for p, w0 in zip(params, pre_step_weights))
+                    )
+
+                with torch.no_grad():
+                    for idx, p in enumerate(params):
+                        u_seed = (
+                            cfg.seed * 1_000_003 + step * 1009 + idx * 17 + 577215
+                        ) & 0x7FFFFFFFFFFFFFFF
+                        gen = _make_local_generator(p.device, u_seed)
+                        noise = torch.randn(p.shape, dtype=torch.float64, device=p.device, generator=gen)
+                        p.add_(noise, alpha=sig_u)
+
+                if should_log and cfg.p3c_diagnostics:
+                    step_diag["total_update_norm"] = math.sqrt(
+                        sum(float((p.detach() - w0).square().sum().item()) for p, w0 in zip(params, pre_step_weights))
+                    )
+
             else:
-                grad_norm = 0.0
+                # Standard path: ALL Phase 3B modes (bit-exact parity!) + fp64_tiny_eps,
+                # gaussian_weight_noise, frozen_weight_noise.
+                optimizer.zero_grad(set_to_none=True)
+                logits = model(train_x, apply_quant=True)
+                loss = train_loss_fn(logits, train_y)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite training loss at step {step}: {loss.item()}")
+                loss.backward()
 
-            optimizer.step()
+                grads = [p.grad for p in params if p.grad is not None]
+                if grads and not torch.stack([torch.isfinite(g).all() for g in grads]).all():
+                    raise FloatingPointError(f"Non-finite gradient at step {step}.")
+
+                if should_log:
+                    grad_sq = sum(float(g.detach().square().sum().item()) for g in grads)
+                    grad_norm = math.sqrt(grad_sq)
+                    if cfg.p3c_diagnostics:
+                        step_diag["train_loss_perturbed"] = float(loss.detach().item())
+                        step_diag["grad_norm_perturbed"] = grad_norm
+                        pre_step_weights = [p.detach().clone() for p in params]
+
+                optimizer.step()
+                if should_log and cfg.p3c_diagnostics:
+                    step_diag["adam_update_norm"] = math.sqrt(
+                        sum(float((p.detach() - w0).square().sum().item()) for p, w0 in zip(params, pre_step_weights))
+                    )
 
             if not torch.stack([torch.isfinite(p).all() for p in params]).all():
                 raise FloatingPointError(f"Non-finite weight after step {step}.")
 
             if should_log:
-                last_row = _evaluate(step, grad_norm=grad_norm)
-                mf.write(json.dumps(last_row, sort_keys=True) + "\n")
+                last_row = _evaluate(step, grad_norm=grad_norm, step_diag=step_diag if cfg.p3c_diagnostics else None)
+                mf.write(json.dumps(last_row, sort_keys=True, allow_nan=False) + "\n")
                 mf.flush()
 
     wall_time = float(time.perf_counter() - t0)
 
     if cfg.save_checkpoint:
-        torch.save(
-            {
-                "master_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                "quantized_weights": {
-                    k: v.detach().cpu() for k, v in model.named_quantized_weights().items()
-                },
-                "config": asdict(cfg),
-                "step": cfg.steps,
+        ckpt_payload: dict[str, Any] = {
+            "master_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "quantized_weights": {
+                k: v.detach().cpu() for k, v in model.named_quantized_weights().items()
             },
-            run_dir / "checkpoint_final.pt",
-        )
+            "config": asdict(cfg),
+            "step": cfg.steps,
+        }
+        if mode == "frozen_weight_noise":
+            ckpt_payload["frozen_offset_weights"] = {
+                k: v.detach().cpu() for k, v in model.named_frozen_offset_weights().items()
+            }
+        torch.save(ckpt_payload, run_dir / "checkpoint_final.pt")
 
     summary: dict[str, Any] = {
         "run_id": cfg.run_id,
@@ -523,6 +1049,13 @@ def run_training(cfg: RunConfig) -> dict[str, Any]:
         "height_at_grok": height_at_grok,
         "llc_records": llc_records,
     }
+    if cfg.eval_curvature:
+        summary["curvature_records"] = curvature_records
+    if mode == "frozen_weight_noise":
+        summary["t_mem_perturbed"] = t_mem_perturbed
+        summary["t_grok_perturbed"] = t_grok_perturbed
+        summary["best_val_acc_perturbed"] = best_val_acc_perturbed
+
     _write_json_atomic(run_dir / "summary.json", summary)
 
     # Atomic DONE sentinel written strictly last
@@ -560,8 +1093,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--k", type=int, default=None)
     parser.add_argument("--m", type=int, default=None)
     parser.add_argument("--clamp-int-bits", type=int, default=None)
+    parser.add_argument("--sigma-g", type=float, default=None)
+    parser.add_argument("--sigma-u", type=float, default=None)
+    parser.add_argument("--calib-every", type=int, default=None)
+    parser.add_argument("--sam-rho", type=float, default=None)
+    parser.add_argument("--sam-eps", type=float, default=None)
     parser.add_argument("--optimizer", type=str, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--eps", type=float, default=None)
     parser.add_argument("--weight-decay", type=float, default=None)
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=None)
@@ -570,6 +1109,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--num-threads", type=int, default=None)
     parser.add_argument("--shuffled-labels", action="store_true")
     parser.add_argument("--eval-llc", action="store_true")
+    parser.add_argument("--p3c-diagnostics", action="store_true")
+    parser.add_argument("--eval-curvature", action="store_true")
     args = parser.parse_args(argv)
 
     cfg = load_run_config_from_yaml(args.config) if args.config else RunConfig()
@@ -584,8 +1125,14 @@ def main(argv: Optional[list[str]] = None) -> None:
         "k": args.k,
         "m": args.m,
         "clamp_int_bits": args.clamp_int_bits,
+        "sigma_g": args.sigma_g,
+        "sigma_u": args.sigma_u,
+        "calib_every": args.calib_every,
+        "sam_rho": args.sam_rho,
+        "sam_eps": args.sam_eps,
         "optimizer": args.optimizer,
         "lr": args.lr,
+        "eps": args.eps,
         "weight_decay": args.weight_decay,
         "steps": args.steps,
         "log_every": args.log_every,
@@ -602,6 +1149,10 @@ def main(argv: Optional[list[str]] = None) -> None:
         cfg.eval_llc = True
     if args.allow_fp32_control:
         cfg.allow_fp32_control = True
+    if args.p3c_diagnostics:
+        cfg.p3c_diagnostics = True
+    if args.eval_curvature:
+        cfg.eval_curvature = True
 
     summary = run_training(cfg)
     print(

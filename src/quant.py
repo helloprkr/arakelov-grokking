@@ -32,6 +32,8 @@ VALID_QUANT_MODES = (
     "float_mantissa_ste_bounded",
     "hard_threshold_ste",
     "matched_noise",
+    "gaussian_weight_noise",
+    "frozen_weight_noise",
 )
 
 
@@ -83,6 +85,12 @@ class QuantConfig:
         elif self.mode == "matched_noise":
             if self.k is None:
                 raise ValueError("matched_noise requires integer bit-depth k.")
+        elif self.mode == "gaussian_weight_noise":
+            if self.k is None:
+                raise ValueError("gaussian_weight_noise requires integer bit-depth k.")
+        elif self.mode == "frozen_weight_noise":
+            if self.k is None:
+                raise ValueError("frozen_weight_noise requires integer bit-depth k.")
 
 
 _INT64_SCALAR_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
@@ -251,6 +259,57 @@ def matched_noise(
     return out
 
 
+def sample_uniform_weight_noise(
+    shape: torch.Size | tuple[int, ...],
+    device: torch.device,
+    k: int,
+    seed: Optional[int] = None,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Draw deterministic zero-mean U(-2^{-(k+1)}, +2^{-(k+1)}) float64 noise tensor."""
+    half_step = math.ldexp(1.0, -(int(k) + 1))
+    if generator is None and seed is not None:
+        generator = torch.Generator(device=device)
+        generator.manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
+    with torch.no_grad():
+        if generator is not None:
+            u = torch.rand(shape, dtype=torch.float64, device=device, generator=generator)
+        else:
+            u = torch.rand(shape, dtype=torch.float64, device=device)
+        noise = (2.0 * u - 1.0) * half_step
+    if not torch.isfinite(noise).all():
+        raise FloatingPointError("Non-finite value produced by sample_uniform_weight_noise.")
+    return noise
+
+
+def gaussian_weight_noise(
+    w: torch.Tensor,
+    k: int,
+    seed: Optional[int] = None,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Add deterministic zero-mean Gaussian N(0, sigma_k^2 I) weight noise with sigma_k = 2^{-k}/sqrt(12).
+
+    Variance-matched to matched_noise(k) and dyadic_ste(k) rounding error, preserving exact
+    identity/STE gradients d(w + noise)/dw == 1.
+    """
+    _require_float64(w)
+    sigma = math.ldexp(1.0, -int(k)) / math.sqrt(12.0)
+    if generator is None and seed is not None:
+        generator = torch.Generator(device=w.device)
+        generator.manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
+    with torch.no_grad():
+        if generator is not None:
+            z = torch.randn(w.shape, dtype=torch.float64, device=w.device, generator=generator)
+        else:
+            z = torch.randn(w.shape, dtype=torch.float64, device=w.device)
+        noise = z * sigma
+    out = w + noise
+    if not torch.isfinite(out).all():
+        raise FloatingPointError("Non-finite value produced by gaussian_weight_noise.")
+    return out
+
+
 def quantize_weight(
     w: torch.Tensor,
     cfg: QuantConfig,
@@ -279,4 +338,10 @@ def quantize_weight(
     if cfg.mode == "matched_noise":
         assert cfg.k is not None
         return matched_noise(w, k=cfg.k, seed=seed, generator=generator)
+    if cfg.mode == "gaussian_weight_noise":
+        assert cfg.k is not None
+        return gaussian_weight_noise(w, k=cfg.k, seed=seed, generator=generator)
+    if cfg.mode == "frozen_weight_noise":
+        assert cfg.k is not None
+        return w + sample_uniform_weight_noise(w.shape, w.device, k=cfg.k, seed=seed, generator=generator)
     raise ValueError(f"Unsupported quant mode: {cfg.mode!r}")
